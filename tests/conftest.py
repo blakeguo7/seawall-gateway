@@ -135,7 +135,7 @@ class FakeKeeper:
             raise KeeperError("out of order")
         await self._stop(user_id)
         room = FakeSeawall(user_id, spec["server_token"])
-        server = served(Starlette(routes=[Route("/{path:path}", room.anything, methods=["GET", "POST", "PUT", "DELETE"])]))
+        server = served(Starlette(routes=[Route("/{path:path}", room.anything, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])]))
         self.addresses[user_id] = await server.__aenter__()
         self.rooms[user_id], self.specs[user_id], self._servers[user_id] = room, spec, server
         return self.addresses[user_id]
@@ -172,7 +172,9 @@ async def provider(request: Request):
     given = request.headers.get("authorization")
     if request.url.path == "/down/models":
         return JSONResponse({}, 500)
-    return JSONResponse({"data": []}, 200 if given == f"Bearer {GOOD_KEY}" else 401)
+    if given != f"Bearer {GOOD_KEY}":
+        return JSONResponse({}, 401)
+    return JSONResponse({"data": [{"id": "m-2"}, {"id": "m-1"}, {"id": "not a model name"}, {"id": 7}]})
 
 
 class Gateway:
@@ -234,6 +236,7 @@ async def make_gateway(database_url, tmp_path):
             keeper = keeper or FakeKeeper()
             fields: dict[str, Any] = dict(
                 database_url=database_url, master_keys={1: b"k" * 32}, keeper_token="t" * 20, providers_file=providers,
+                web_dir=tmp_path / "no-page",
                 cookie_secure=False, requests_per_minute=10_000, messages_per_minute=10_000, attempts_per_minute=10_000,
             )
             app = create_app(Settings(**{**fields, **changes}), keeper=keeper)

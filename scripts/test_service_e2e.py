@@ -29,8 +29,7 @@ PROJECT = PREFIX = "seawall-e2e"
 PASSWORD, KEY = "correct horse battery", "sk-e2e-0123456789-SECRET"
 IDLE_SECONDS = 20
 
-# The provider. In its own container it says which keys are good. Inside a user's room it plays the model
-# (rooms reach real providers over HTTPS only): "RUN <command>" makes it call the bash tool.
+# The provider: says which keys are good, and plays the model. "RUN <command>" makes it call the bash tool.
 PROVIDER = r'''
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,12 +94,8 @@ class User:
         return f"{PREFIX}-{self.id}-seawall"
 
     def enter(self) -> None:
-        """Open the room, and make sure that the stand-in model runs in it."""
+        """Open the room if it is closed."""
         self.http.get("/v1/sessions").raise_for_status()
-        running = "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 9000), 1)' 2>/dev/null"
-        docker("exec", self.container, "bash", "-c",
-               f"{running} || {{ echo '{base64.b64encode(PROVIDER.encode()).decode()}' | base64 -d > /tmp/model.py; "
-               f"(setsid python3 /tmp/model.py >/dev/null 2>&1 &); for i in $(seq 50); do {running} && break; sleep 0.1; done; }}")
 
     def sh(self, command: str) -> str:
         """Run a command where the user's agent runs its commands."""
@@ -142,7 +137,7 @@ class Service:
         }.items()))
         (folder / "provider.py").write_text(PROVIDER)
         (folder / "providers.json").write_text(json.dumps({"e2e": {
-            "name": "E2E", "example_model": "m", "base_url": "http://127.0.0.1:9000/v1", "models_url": "http://provider:9000/v1/models",
+            "name": "E2E", "example_model": "m", "base_url": "http://provider:9000/v1",
         }}))
         (folder / "extra.yaml").write_text(json.dumps({"services": {
             "gateway": {"environment": {"GATEWAY_PROVIDERS_FILE": "/providers.json"},
@@ -220,9 +215,16 @@ def test_a_new_users_first_request_opens_their_room_and_the_agent_works(service,
 
     alice.http.put("/v1/files/content", params={"path": "diary/secret.txt"}, content=b"alice's secret\n").raise_for_status()
     session = alice.http.post("/v1/sessions", json={"cwd": "diary", "title": "alice's work"}).raise_for_status().json()
-    assert "web_search" in session["spec"]["disallowed_tools"]
+    assert "cron_create" in session["spec"]["disallowed_tools"] and "web_search" not in session["spec"]["disallowed_tools"]
     assert alice.ask(session["id"], "RUN tr a-z A-Z < secret.txt | tee loud.txt") == "ALICE'S SECRET"
     assert alice.http.get("/v1/files/content", params={"path": "diary/loud.txt"}).content == b"ALICE'S SECRET\n"
+
+
+def test_the_web_page_is_there(service):
+    page = httpx.get(service.url, trust_env=False)
+    script = re.search(r'src="(/assets/[^"]+\.js)"', page.text)
+    assert page.status_code == 200 and script and "default-src 'self'" in page.headers["content-security-policy"]
+    assert httpx.get(service.url + script[1], trust_env=False).status_code == 200
 
 
 def test_events_come_through_as_they_happen(alice):
@@ -268,12 +270,12 @@ def test_bobs_agent_cannot_reach_anything_but_its_own_room(service, alice, bob):
     assert len(targets) >= 9  # Alice's three, Bob's gate, the gateway's three, keeper, mysql, provider
 
     def open_ports(addresses: list[str]) -> str:
-        checks = " ".join(f"{ip}:{port}" for ip in addresses for port in (8765, 3128, 8000, 9000, 3306))
+        checks = " ".join(f"{ip}:{port}" for ip in addresses for port in (8765, 8766, 3128, 8000, 9000, 3306))
         return bob.sh("for t in " + checks + "; do (timeout 2 bash -c \"</dev/tcp/${t%:*}/${t#*:}\" 2>/dev/null && echo $t) & done; wait")
 
     own_gate = json.loads(docker("inspect", f"{PREFIX}-{bob.id}-gate", "--format", "{{json .NetworkSettings.Networks}}"))
     own_gate = own_gate[f"{PREFIX}-{bob.id}-network"]["IPAddress"]
-    assert sorted(open_ports([own_gate]).split()) == [f"{own_gate}:3128", f"{own_gate}:8765"]  # the probe does find open ports
+    assert sorted(open_ports([own_gate]).split()) == [f"{own_gate}:{port}" for port in (3128, 8765, 8766)]  # the probe does find open ports
     assert open_ports([ip for _, ip in targets]) == ""
     # nor through the gate, which is the one thing it can talk to
     for _, ip in targets:
@@ -286,6 +288,7 @@ def test_bobs_agent_cannot_reach_anything_but_its_own_room(service, alice, bob):
 def test_the_rooms_share_no_secret(service, alice, bob):
     env = {user.name: dict(line.split("=", 1) for line in user.sh("env").splitlines() if "=" in line) for user in (alice, bob)}
     assert env["alice"]["SEAWALL_SERVER_TOKEN"] != env["bob"]["SEAWALL_SERVER_TOKEN"]
+    assert not any(KEY in value for user in env.values() for value in user.values())  # the gate has it
     for name, value in service.secrets.items():
         assert not any(value.split(":")[-1] in v for user in env.values() for v in user.values()), name
 
@@ -331,12 +334,30 @@ def test_an_unused_room_closes_and_comes_back_with_everything_in_it(service, ali
     assert alice.ask(session, "RUN cat loud.txt") == "ALICE'S SECRET"
 
 
-def test_a_site_the_user_adds_can_be_reached_from_their_room_only(alice, bob):
-    look = "curl -sS -m 15 -o /dev/null -w '%{http_code}' https://docs.python.org/3/ 2>&1"
-    assert "403" in alice.sh(look)
-    alice.http.put("/api/sites", json={"hosts": ["docs.python.org"]}).raise_for_status()
+def test_everyone_chooses_for_themselves_how_far_their_agent_gets(alice, bob):
+    def look(user: User, url: str) -> str:
+        return user.sh(f"curl -sS -m 15 -o /dev/null -w '%{{http_code}}' {url} 2>&1")
+
+    python, github = "https://docs.python.org/3/", "https://github.com/"
+    assert (look(alice, python), look(alice, github)) == ("200", "200")  # open, unless they say otherwise
+    alice.http.put("/api/network", json={"mode": "list", "hosts": ["docs.python.org"]}).raise_for_status()
     alice.enter()
-    assert alice.sh(look) == "200" and "403" in bob.sh(look)
+    assert look(alice, python) == "200" and "403" in look(alice, github) and look(bob, github) == "200"
+
+
+def test_a_user_can_let_the_agent_work_without_questions(alice):
+    session = alice.http.post("/v1/sessions", json={}).json()["id"]
+    alice.http.post(f"/v1/sessions/{session}/messages", json={"text": "RUN echo done > auto.txt"}).raise_for_status()
+    waiting = {"status": "pending"}
+    deadline = time.monotonic() + 20
+    while not alice.http.get(f"/v1/sessions/{session}/approvals", params=waiting).json()["approvals"]:
+        assert time.monotonic() < deadline, "no question came"
+        time.sleep(0.1)
+    alice.http.patch(f"/v1/sessions/{session}", json={"permission_mode": "full_auto"}).raise_for_status()  # in the middle of it
+    while alice.http.get(f"/v1/sessions/{session}").json()["state"] != "idle":
+        assert time.monotonic() < deadline, "the run did not go on"
+        time.sleep(0.1)
+    assert alice.http.get("/v1/files/content", params={"path": "auto.txt"}).content == b"done\n"
 
 
 def test_deleting_an_account_leaves_nothing_and_harms_nobody(service, alice, bob):

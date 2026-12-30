@@ -11,7 +11,7 @@ from keeper.rooms import RoomKeeper, RoomLimits, RoomSpec
 TOKEN = "t" * 20
 SPEC = {
     "server_token": "s" * 64, "model_base_url": "https://api.deepseek.com/v1", "model_name": "deepseek-chat",
-    "model_api_key": "sk-123456", "sites": ["github.com"],
+    "model_api_key": "sk-123456", "network": "list", "sites": ["github.com"],
 }
 
 
@@ -64,7 +64,7 @@ async def test_nobody_else_is_listened_to(keeper):
 
 @pytest.mark.parametrize("change", [
     {"image": "evil"}, {"command": "sh"}, {"volumes": ["/:/host"]}, {"model_api_key": "a b"}, {"model_name": "x\ny"},
-    {"model_base_url": "file:///etc/passwd"}, {"server_token": "short"}, {"sites": ["a.com,b.com"]}, {"sites": ["a.com"] * 21},
+    {"model_base_url": "file:///etc/passwd"}, {"server_token": "short"}, {"sites": ["a.com,b.com"]}, {"sites": ["a.com"] * 21}, {"network": "host"},
 ])
 async def test_there_is_no_way_to_ask_for_more_than_a_room(keeper, change):
     assert (await keeper.post("/rooms/7/open", json={**SPEC, **change})).status_code == 422

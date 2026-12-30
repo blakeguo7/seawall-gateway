@@ -3,17 +3,18 @@
 让陌生人也能用 [Seawall](https://github.com/blakeguo7/seawall)：每个用户注册一个账号，填上自己的 API key，就有一个自己的 Seawall，跑在单独的容器里，互相碰不到。
 
 ```
-浏览器 ──> 网关 ──> 小王的门 ──> 小王的 Seawall ──> 小王的门 ──> DeepSeek / Qwen / GLM
-            │  └──> 小李的门 ──> 小李的 Seawall ──> 小李的门 ──> DeepSeek / Qwen / GLM
+浏览器 ──> 网关 ──> 小王的门 ──> 小王的 Seawall ──> 小王的门 ──> 模型厂商、公开的网站
+            │  └──> 小李的门 ──> 小李的 Seawall ──> 小李的门 ──> 模型厂商、公开的网站
             ├──> MySQL
             └──> 管家（keeper）──> Docker
 ```
 
 | 部分 | 做什么 |
 | --- | --- |
+| 网页（web） | 用户看到的页面：登录、对话、文件、设置。用 React 和 TypeScript 写，由网关提供 |
 | 网关（gateway） | 注册、登录、保存 key、限流，再把请求转到用户自己的房间 |
 | 管家（keeper） | 开、关、删房间。只有它能控制 Docker，也只有网关能找它 |
-| MySQL | 存账号、邀请码、加密后的 key、用户添加的网站 |
+| MySQL | 存账号、邀请码、加密后的 key、每个人的网络设置 |
 | 房间（room） | 一个用户的两个容器、一个网络和两个数据卷。Seawall 在里面，门（gate）管进出 |
 
 房间里面是怎么封闭的，见 Seawall 的 [docs/container.md](https://github.com/blakeguo7/seawall/blob/main/docs/container.md)。
@@ -48,7 +49,9 @@
    docker compose exec gateway python -m gateway invite
    ```
 
-5. 打开 <http://127.0.0.1:8000/docs>，依次试 `register`、`login`、`PUT /api/key`。网页还没有做，先用这个页面代替。
+5. 打开 <http://127.0.0.1:8000>，用邀请码注册，填上自己的 API key，就可以开始用了。
+
+想看每个接口长什么样，可以打开 <http://127.0.0.1:8000/docs>。
 
 `docker compose down` 会停掉网关、管家和 MySQL，数据都留着。它**不会**停掉用户的房间，那些要用下面这条命令：
 
@@ -71,6 +74,19 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 
 ---
 
+## 自动执行和上网，为什么可以放开
+
+默认情况下，助手运行命令不会一条条问，也能访问所有公开的网站。能这样放开，是因为别的地方管住了：
+
+- **它在容器里。** 命令再怎么出错，也只会弄坏这个用户自己的文件。
+- **key 不在容器里。** 每个用户的门替 Seawall 加上 key，再转给模型厂商。所以就算恶意网页骗助手去找 key，它也找不到。
+- **内网永远不通。** 门会先查出网站的真实地址，是内网地址就拒绝。对外也只开放 443 和 80 端口，不能发邮件，也不能连别人的 SSH。
+- **特别危险的命令还是会拒绝**，比如删除整个主目录。
+
+还有一样是管不住的：恶意网页可以骗助手把**工作区里的文件**发出去。有不能外传的文件时，要在设置里换成"只有名单里的网站"。
+
+---
+
 ## 复盘的时候按这个顺序看
 
 | 顺序 | 文件 | 看什么 |
@@ -78,11 +94,29 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 | 1 | `src/gateway/db.py` | 有哪些表 |
 | 2 | `src/gateway/auth.py` | 邀请码怎么保证只用一次，登录怎么记住，怎么防别的网站冒充用户（CSRF） |
 | 3 | `src/gateway/security.py` | 密码怎么存，API key 怎么加密 |
-| 4 | `src/gateway/own_settings.py` | 保存 key 之前先试一次，用户怎么添加网站 |
+| 4 | `src/gateway/own_settings.py` | 保存 key 之前先试一次，用户怎么设置能访问哪些网站 |
 | 5 | `src/gateway/rooms.py` | 什么时候开关房间，位置满了怎么办，怎么避免同时开两次 |
 | 6 | `src/gateway/proxy.py` | 哪些请求可以转，流式的回答怎么转 |
 | 7 | `src/gateway/limits.py` | 限流用的令牌桶（Token Bucket） |
 | 8 | `src/keeper/` | 怎么用 Docker 开房间，为什么要和网关分开 |
+| 9 | `web/src/stream.ts` | 断网以后怎么接着显示，一句不少也不重复 |
+| 10 | `web/src/transcript.ts` | 怎么把一个个事件变成页面上的对话 |
+| 11 | `web/src/pages/Chat.tsx`、`Composer.tsx` | 对话和输入框 |
+| 12 | `web/src/explain.ts` | 页面上的提示：怎么把厂商的英文报错变成一句中文 |
+
+---
+
+## 改网页
+
+先让整套服务在 8000 端口跑起来，再执行：
+
+```bash
+cd web && npm install && npm run dev
+```
+
+打开它给出的地址，改了代码会马上看到。正式的页面在打包镜像的时候生成，用 `docker compose up -d --build` 更新。
+
+网页只能加载网关自己提供的脚本、样式和图片，这是用 CSP（Content-Security-Policy）限制的。助手的回答里如果有别的网站的图片，也只显示成链接。不然有人可以骗助手把工作区里的内容写进图片地址，图片一加载，内容就传出去了。
 
 ---
 
@@ -99,7 +133,8 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 | `DELETE /api/me` | 删除账号，连同容器、文件、聊天记录和 key，不能恢复 |
 | `GET /api/providers` | 可以选哪些模型厂商 |
 | `GET`、`PUT`、`DELETE /api/key` | 自己的 key。保存以后只能看到最后 4 位 |
-| `GET`、`PUT /api/sites` | 允许 agent 访问的其他网站，最多 20 个 |
+| `POST /api/models` | 这个 key 能用哪些模型，由厂商回答 |
+| `GET`、`PUT /api/network` | agent 能访问哪些网站：`mode` 是 `open`（所有公开的网站）或 `list`（只有名单里的），`hosts` 是名单，最多 20 个 |
 | `/v1/...` | 会话、消息、事件、审批、文件，和 Seawall 的接口一样，见它的 [docs/server.md](https://github.com/blakeguo7/seawall/blob/main/docs/server.md) |
 
 常见的错误：`no_key`（还没有保存 key）、`busy`（有任务在跑，先不能改设置）、`all_rooms_taken`（位置满了）、`too_many_requests`（太快了）。
@@ -143,7 +178,7 @@ docker compose exec gateway python -m gateway set-password 用户名
 scripts/test.sh
 ```
 
-每组测试会自己启动一个临时的 MySQL，房间用假的代替。大约半分钟。
+每组测试会自己启动一个临时的 MySQL，房间用假的代替；网页的测试也在里面。大约半分钟。
 
 ```bash
 .venv/bin/python scripts/test_service_e2e.py
@@ -151,16 +186,18 @@ scripts/test.sh
 
 用真的容器启动整套服务，开两个账号互相试探，再把用过的东西都删掉。大约一分钟，不需要 API key，也不会碰到正在运行的服务。
 
-第一次测试之前，要先用 `uv sync` 装好依赖。
+第一次测试之前，要先装好依赖：`uv sync`，还有 `cd web && npm install`。
 
 ---
 
 ## 现在还做不到的
 
-- **还没有网页**，这是下一个阶段的事。
+- **网页上不能删除文件**，可以让助手删。
+- **审批的时候看不到要写的内容**，只能看到文件名。写完以后可以下载来看。
 - **只能跑一个网关。** 限流的次数和谁的房间开着，都记在它的内存里。要跑好几个，就得把这些放进 Redis。
 - **登录的次数限制是按 IP 算的。** 前面加了 Nginx 以后，要告诉网关相信它传来的 IP（`FORWARDED_ALLOW_IPS`），不然所有人会被当成同一个 IP。
-- **key 在用户自己的容器里是明文的。** 他自己的 agent 看得到，别人看不到。能控制这台服务器的人也看得到。
+- **能控制这台服务器的人看得到 key。** 它在门的容器里是明文的，不然没办法用。
+- **用户的 agent 从你的服务器上网。** 有人拿它做坏事，投诉会找到你，所以邀请码只发给信得过的人。
 - **忘记密码要找你。** 没有邮箱，只能由你用 `set-password` 重设。
 
 ---

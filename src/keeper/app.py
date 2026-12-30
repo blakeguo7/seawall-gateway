@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -37,6 +37,7 @@ class SpecIn(BaseModel):
     model_base_url: Annotated[str, Word, StringConstraints(pattern=r"^https?://")]
     model_name: Annotated[str, Word]
     model_api_key: Annotated[str, Word]
+    network: Literal["open", "list"]
     sites: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9.-]+$", max_length=253)]] = Field(max_length=20)
 
 

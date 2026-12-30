@@ -36,6 +36,8 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(Moment, default=now)
     blocked: Mapped[bool] = mapped_column(default=False)
+    # Where the agent may go: "open" is every public website, "list" only the usual few and ``Site``.
+    network: Mapped[str] = mapped_column(String(8), default="open", server_default="open")
 
 
 class Invite(Base):
@@ -76,7 +78,7 @@ class ModelKey(Base):
 
 
 class Site(Base):
-    """A host the user lets their agent reach, besides the ones everybody's may."""
+    """A host the user's agent may reach although their network is a "list"."""
 
     __tablename__ = "sites"
 

@@ -18,6 +18,7 @@ class Provider(BaseModel):
     base_url: str
     example_model: str
     models_url: str | None = None  # where a key is tried out; ``base_url`` + ``/models`` if not given
+    key_url: str = ""  # the provider's page where users get a key
 
     @property
     def check_url(self) -> str:
@@ -34,6 +35,8 @@ class Settings(BaseSettings):
     keeper_url: str = "http://keeper:9000"
     keeper_token: str
     providers_file: Path = Path(__file__).with_name("providers.json")
+
+    web_dir: Path = Path("web/dist")  # the built web page; without it there is only the API
 
     max_open_rooms: int = 5  # users whose containers run at the same time
     idle_minutes: float = 15  # a room nobody uses is closed after this

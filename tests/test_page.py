@@ -1,0 +1,30 @@
+"""The web page: who may see it, and what it may load."""
+
+from __future__ import annotations
+
+
+async def test_the_page_is_served_and_may_load_nothing_from_elsewhere(make_gateway, tmp_path):
+    web = tmp_path / "web"
+    (web / "assets").mkdir(parents=True)
+    (web / "index.html").write_text("<title>Seawall</title>")
+    (web / "assets" / "index-abc.js").write_text("1")
+    gateway = await make_gateway(web_dir=web)
+    http = gateway.client()
+
+    page = await http.get("/")
+    assert page.status_code == 200 and "Seawall" in page.text
+    policy = page.headers["content-security-policy"]
+    assert "default-src 'self'" in policy and "frame-ancestors 'none'" in policy and "unsafe" not in policy
+    assert page.headers["cache-control"] == "no-cache"  # so that a new version is seen at once
+    assert "immutable" in (await http.get("/assets/index-abc.js")).headers["cache-control"]
+
+    # the page does not get in the way of the API, nor lead out of its directory
+    assert (await http.get("/api/me")).status_code == 401
+    assert (await http.get("/v1/sessions")).status_code == 401
+    for path in ("/api/nothing", "/../pyproject.toml", "/%2e%2e/providers.json"):
+        answer = await http.get(path)
+        assert answer.status_code == 404 and answer.json()["error"]["code"] == "not_found", path
+
+
+async def test_without_a_page_there_is_only_the_api(gateway):
+    assert (await gateway.client().get("/")).status_code == 404
