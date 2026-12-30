@@ -1,0 +1,108 @@
+# The whole service on one machine. See README.md.
+#
+#   browser ──> gateway ──> gate of user 1 ──> Seawall of user 1
+#                  │   └──> gate of user 2 ──> Seawall of user 2
+#                  ├──> mysql
+#                  └──> keeper ──> Docker, which starts and stops the users' containers
+#
+# The users' containers are not listed here: the keeper makes them.
+name: seawall-gateway
+
+x-closed-in: &closed-in
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  tmpfs: ["/tmp:size=64m,mode=1777,nosuid,nodev"]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "5"}
+
+services:
+  gateway:
+    <<: *closed-in
+    image: seawall-gateway:local
+    build: .
+    mem_limit: 512m
+    depends_on:
+      mysql: {condition: service_healthy}
+      keeper: {condition: service_healthy}
+    environment:
+      GATEWAY_DATABASE_URL: mysql+asyncmy://gateway:${MYSQL_PASSWORD:?run scripts/setup.py first}@mysql/gateway
+      GATEWAY_MASTER_KEYS: ${MASTER_KEYS:?run scripts/setup.py first}
+      GATEWAY_KEEPER_TOKEN: ${KEEPER_TOKEN:?run scripts/setup.py first}
+      GATEWAY_COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      GATEWAY_DOCS: ${DOCS:-false}
+      GATEWAY_MAX_OPEN_ROOMS: ${MAX_OPEN_ROOMS:-5}
+      GATEWAY_IDLE_MINUTES: ${IDLE_MINUTES:-15}
+    networks: [doors, control, database]
+    ports: ["127.0.0.1:${PORT:-8000}:8000"]    # this machine only; HTTPS goes in front of it
+    healthcheck: &healthcheck
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 4s
+      start_period: 60s
+      start_interval: 1s
+
+  # Whoever has Docker's socket owns the machine, so the program that has it does very little, and
+  # only the gateway can talk to it.
+  keeper:
+    <<: *closed-in
+    image: seawall-gateway:local
+    command: ["uvicorn", "--factory", "keeper.serve:app", "--host", "0.0.0.0", "--port", "9000", "--no-server-header"]
+    user: root    # the socket belongs to root; all of root's other powers are dropped above
+    mem_limit: 256m
+    environment:
+      KEEPER_TOKEN: ${KEEPER_TOKEN:?run scripts/setup.py first}
+      KEEPER_CPUS: ${ROOM_CPUS:-1}
+      KEEPER_MEMORY_MB: ${ROOM_MEMORY_MB:-1024}
+      KEEPER_RUNTIME: ${ROOM_RUNTIME:-}
+      KEEPER_FILES_SIZE: ${ROOM_FILES_SIZE:-}
+      KEEPER_STATE_SIZE: ${ROOM_STATE_SIZE:-}
+      KEEPER_PREFIX: ${ROOM_PREFIX:-seawall}
+      KEEPER_NETWORKS: ${ROOM_NETWORKS:-10.224.0.0/12}
+      KEEPER_DOORS_NETWORK: ${ROOM_PREFIX:-seawall}-doors
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    networks: [control]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9000/healthz', timeout=2)"]
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--innodb-buffer-pool-size=128M", "--performance-schema=OFF"]
+    mem_limit: 768m
+    environment:
+      MYSQL_DATABASE: gateway
+      MYSQL_USER: gateway
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?run scripts/setup.py first}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes: ["mysql:/var/lib/mysql"]
+    networks: [database]
+    healthcheck:
+      # Over TCP: while MySQL sets itself up for the first time, it answers on its socket only.
+      test: ["CMD-SHELL", "mysql -h127.0.0.1 -ugateway -p\"$$MYSQL_PASSWORD\" -e 'select 1' gateway"]
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      start_interval: 1s
+
+  # Only for building, from the Seawall repository:  docker compose --profile images build
+  seawall-image:
+    image: seawall:local
+    build: {context: "${SEAWALL_REPO:-../Seawall}", dockerfile: deploy/Dockerfile}
+    profiles: [images]
+  gate-image:
+    image: seawall-gate:local
+    build: {context: "${SEAWALL_REPO:-../Seawall}/deploy/gate"}
+    profiles: [images]
+
+networks:
+  doors: {name: "${ROOM_PREFIX:-seawall}-doors"}    # the gateway and all gates; the keeper finds it by this name
+  control: {internal: true}       # gateway and keeper
+  database: {internal: true}      # gateway and mysql
+
+volumes:
+  mysql: {}

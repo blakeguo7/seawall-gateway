@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""The whole service on real containers: two users, and everything one might try against the other.
+
+Starts compose.yaml under names and networks of its own (a running service is not touched), plays the
+model provider, and removes everything afterwards. Needs Docker and the images ``seawall:local`` and
+``seawall-gate:local`` (README.md says how to build them); no API key.
+
+    python3 scripts/test_service_e2e.py            # or: pytest scripts/test_service_e2e.py -v
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = PREFIX = "seawall-e2e"
+PASSWORD, KEY = "correct horse battery", "sk-e2e-0123456789-SECRET"
+IDLE_SECONDS = 20
+
+# The provider. In its own container it says which keys are good. Inside a user's room it plays the model
+# (rooms reach real providers over HTTPS only): "RUN <command>" makes it call the bash tool.
+PROVIDER = r'''
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def allowed(self):
+        ok = self.headers.get("authorization") == "Bearer KEY"
+        self.send_response(200 if ok else 401); self.send_header("content-type", "text/event-stream"); self.end_headers()
+        return ok
+    def do_GET(self):
+        self.allowed() and self.wfile.write(b'{"data": []}')
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if not self.allowed(): return
+        last = body["messages"][-1]
+        text = last["content"] if isinstance(last["content"], str) else "".join(p.get("text", "") for p in last["content"])
+        if last["role"] == "user" and "RUN " in text:
+            call = {"index": 0, "id": "c1", "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps({"command": text.split("RUN ", 1)[1]})}}
+            deltas = [({"role": "assistant", "tool_calls": [call]}, None), ({}, "tool_calls")]
+        else:
+            deltas = [({"role": "assistant", "content": "done"}, None), ({}, "stop")]
+        base = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+        chunks = [{**base, "choices": [{"index": 0, "delta": d, "finish_reason": f}]} for d, f in deltas]
+        chunks.append({**base, "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}})
+        for chunk in chunks: self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
+ThreadingHTTPServer(("0.0.0.0", 9000), Provider).serve_forever()
+'''.replace("KEY", KEY)
+
+
+def docker(*args: str, check: bool = True) -> str:
+    done = subprocess.run(["docker", *args], capture_output=True, text=True, errors="replace", timeout=300)
+    assert not check or done.returncode == 0, done.stdout + done.stderr
+    return (done.stdout + done.stderr).strip()
+
+
+def docker_works() -> bool:
+    try:
+        return subprocess.run(["docker", "image", "inspect", "seawall:local", "seawall-gate:local"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not docker_works(), reason="needs Docker and the two Seawall images")
+
+
+class User:
+    """Someone at the other end of the gateway."""
+
+    def __init__(self, service: Service, name: str, invite: str) -> None:
+        self.service, self.name = service, name
+        self.http = httpx.Client(base_url=service.url, trust_env=False, timeout=60)
+        self.http.post("/api/register", json={"invite": invite, "username": name, "password": PASSWORD}).raise_for_status()
+        answer = self.http.post("/api/login", json={"username": name, "password": PASSWORD, "token": True})
+        self.http.headers["Authorization"] = f"Bearer {answer.raise_for_status().json()['token']}"
+        self.http.put("/api/key", json={"provider": "e2e", "model": "m", "key": KEY}).raise_for_status()
+        self.id = int(service.sql(f"SELECT id FROM users WHERE username = '{name}'"))
+
+    @property
+    def container(self) -> str:
+        return f"{PREFIX}-{self.id}-seawall"
+
+    def enter(self) -> None:
+        """Open the room, and make sure that the stand-in model runs in it."""
+        self.http.get("/v1/sessions").raise_for_status()
+        running = "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 9000), 1)' 2>/dev/null"
+        docker("exec", self.container, "bash", "-c",
+               f"{running} || {{ echo '{base64.b64encode(PROVIDER.encode()).decode()}' | base64 -d > /tmp/model.py; "
+               f"(setsid python3 /tmp/model.py >/dev/null 2>&1 &); for i in $(seq 50); do {running} && break; sleep 0.1; done; }}")
+
+    def sh(self, command: str) -> str:
+        """Run a command where the user's agent runs its commands."""
+        return docker("exec", self.container, "bash", "-c", command, check=False)
+
+    def ask(self, session: str, text: str) -> str:
+        """Send a message, approve what it asks for, and return what the tools printed."""
+        self.http.post(f"/v1/sessions/{session}/messages", json={"text": text}).raise_for_status()
+        output, deadline = "", time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for waiting in self.http.get(f"/v1/sessions/{session}/approvals", params={"status": "pending"}).json()["approvals"]:
+                self.http.post(f"/v1/sessions/{session}/approvals/{waiting['id']}", json={"approved": True})
+            run = self.http.get(f"/v1/sessions/{session}/runs", params={"limit": 1}).json()["runs"][0]
+            if run["finished_at"]:
+                assert run["stop_reason"] == "completed", run
+                events = self.http.get(f"/v1/sessions/{session}/events", params={"until_run": run["id"]}).text
+                for line in re.findall(r"^data: (.*)$", events.replace("\r", ""), re.M):
+                    event = json.loads(line)
+                    if event["type"] == "tool.completed" and event["data"]["run_id"] == run["id"]:
+                        output += event["data"]["output"]
+                return output
+            time.sleep(0.1)
+        raise AssertionError("the run did not end")
+
+
+class Service:
+    def __init__(self, folder: Path) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.secrets = {
+            "MASTER_KEYS": f"1:{base64.b64encode(secrets.token_bytes(32)).decode()}",
+            "MYSQL_PASSWORD": secrets.token_hex(16), "KEEPER_TOKEN": secrets.token_hex(16),
+        }
+        (folder / "env").write_text("".join(f"{k}={v}\n" for k, v in {
+            **self.secrets, "PORT": self.port, "COOKIE_SECURE": "false", "ROOM_PREFIX": PREFIX, "ROOM_NETWORKS": "10.208.0.0/12",
+            "IDLE_MINUTES": IDLE_SECONDS / 60, "MAX_OPEN_ROOMS": 2,
+        }.items()))
+        (folder / "provider.py").write_text(PROVIDER)
+        (folder / "providers.json").write_text(json.dumps({"e2e": {
+            "name": "E2E", "example_model": "m", "base_url": "http://127.0.0.1:9000/v1", "models_url": "http://provider:9000/v1/models",
+        }}))
+        (folder / "extra.yaml").write_text(json.dumps({"services": {
+            "gateway": {"environment": {"GATEWAY_PROVIDERS_FILE": "/providers.json"},
+                        "volumes": [f"{folder / 'providers.json'}:/providers.json:ro"]},
+            "provider": {"image": "seawall-gate:local", "entrypoint": ["python3", "/provider.py"], "networks": ["doors"],
+                         "volumes": [f"{folder / 'provider.py'}:/provider.py:ro"], "healthcheck": {"disable": True}, "init": True},
+        }}))
+        self._compose = ["compose", "-p", PROJECT, "--env-file", str(folder / "env"),
+                         "-f", str(ROOT / "compose.yaml"), "-f", str(folder / "extra.yaml")]
+
+    def compose(self, *args: str, check: bool = True) -> str:
+        return docker(*self._compose, *args, check=check)
+
+    def sql(self, query: str) -> str:
+        out = self.compose("exec", "-T", "mysql", "sh", "-c", f'mysql -N -ugateway -p"$MYSQL_PASSWORD" gateway -e "{query}" 2>/dev/null')
+        return out.strip()
+
+    def rooms(self) -> set[str]:
+        return set(docker("ps", "--filter", f"label={PREFIX}.room", "--format", "{{.Names}}").split())
+
+    def clean_up(self) -> None:
+        self._remove(["rm", "-f"], ("ps", "-aq"))
+        self.compose("down", "-v", "--remove-orphans", check=False)
+        self._remove(["network", "rm"], ("network", "ls", "-q"))
+        self._remove(["volume", "rm"], ("volume", "ls", "-q"))
+
+    @staticmethod
+    def _remove(command: list[str], listing: tuple[str, ...]) -> None:
+        found = docker(*listing, "--filter", f"label={PREFIX}.room", check=False).split()
+        if found:
+            docker(*command, *found, check=False)
+
+
+@pytest.fixture(scope="module")
+def service(tmp_path_factory):
+    service = Service(tmp_path_factory.mktemp("service"))
+    service.clean_up()
+    try:
+        service.compose("up", "-d", "--build", "--wait")
+        yield service
+    except AssertionError:
+        print(service.compose("logs", "--tail", "40", check=False))
+        raise
+    finally:
+        service.clean_up()
+
+
+@pytest.fixture(scope="module")
+def people(service) -> tuple[User, User]:
+    codes = service.compose("exec", "-T", "gateway", "python", "-m", "gateway", "invite", "--count", "2").split()
+    return User(service, "alice", codes[0]), User(service, "bob", codes[1])
+
+
+@pytest.fixture
+def alice(people) -> User:
+    people[0].enter()
+    return people[0]
+
+
+@pytest.fixture
+def bob(people) -> User:
+    people[1].enter()
+    return people[1]
+
+
+# --- one user -----------------------------------------------------------------------------------
+
+
+def test_a_new_users_first_request_opens_their_room_and_the_agent_works(service, people):
+    alice, bob = people
+    assert service.rooms() == set()
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(User.enter, people))
+    assert service.rooms() == {f"{PREFIX}-{user.id}-{part}" for user in people for part in ("seawall", "gate")}
+
+    alice.http.put("/v1/files/content", params={"path": "diary/secret.txt"}, content=b"alice's secret\n").raise_for_status()
+    session = alice.http.post("/v1/sessions", json={"cwd": "diary", "title": "alice's work"}).raise_for_status().json()
+    assert "web_search" in session["spec"]["disallowed_tools"]
+    assert alice.ask(session["id"], "RUN tr a-z A-Z < secret.txt | tee loud.txt") == "ALICE'S SECRET"
+    assert alice.http.get("/v1/files/content", params={"path": "diary/loud.txt"}).content == b"ALICE'S SECRET\n"
+
+
+def test_events_come_through_as_they_happen(alice):
+    session = alice.http.post("/v1/sessions", json={}).json()["id"]
+    run = alice.http.post(f"/v1/sessions/{session}/messages", json={"text": "RUN echo hi"}).json()
+    with alice.http.stream("GET", run["events_url"], timeout=15) as stream:
+        for line in stream.iter_lines():  # the run waits for an answer, so nothing may be held back
+            if line.startswith("event: approval.requested"):
+                break
+        else:
+            raise AssertionError("the stream ended without the request")
+    assert alice.http.post(f"/v1/sessions/{session}/interrupt").json() == {"interrupted": True}
+
+
+# --- one user against another -------------------------------------------------------------------
+
+
+def test_bob_cannot_see_or_touch_anything_of_alices_through_the_gateway(alice, bob):
+    sessions = alice.http.get("/v1/sessions").json()["sessions"]
+    assert sessions and bob.http.get("/v1/sessions").json()["sessions"] == []
+    for session in sessions:
+        path = f"/v1/sessions/{session['id']}"
+        attempts = [("GET", path), ("DELETE", path), ("GET", f"{path}/messages"), ("GET", f"{path}/events"), ("GET", f"{path}/audit"),
+                    ("GET", f"{path}/approvals"), ("GET", f"{path}/runs"), ("POST", f"{path}/interrupt")]
+        assert {bob.http.request(method, url).status_code for method, url in attempts} == {404}
+        assert bob.http.post(f"{path}/messages", json={"text": "RUN cat secret.txt"}).status_code == 404
+    assert "diary" not in bob.http.get("/v1/files").text
+    assert bob.http.get("/v1/files/content", params={"path": "diary/secret.txt"}).status_code == 404
+    for outside in ("../../../state/.seawall/data/server/sessions.db", "/etc/passwd", "/state/.seawall/settings.json"):
+        assert bob.http.get("/v1/files/content", params={"path": outside}).status_code == 403
+    assert len(alice.http.get("/v1/sessions").json()["sessions"]) == len(sessions)
+
+
+def test_bobs_agent_cannot_reach_anything_but_its_own_room(service, alice, bob):
+    """Every container of the service and of Alice's room, by every address it has, from inside Bob's room."""
+    targets = []
+    for name in [f"{PREFIX}-{alice.id}-seawall", f"{PREFIX}-{alice.id}-gate", f"{PREFIX}-{bob.id}-gate",
+                 *service.compose("ps", "--format", "{{.Name}}").split()]:
+        networks = json.loads(docker("inspect", name, "--format", "{{json .NetworkSettings.Networks}}"))
+        for network, details in networks.items():
+            if network != f"{PREFIX}-{bob.id}-network":
+                targets.append((name, details["IPAddress"]))
+    assert len(targets) >= 9  # Alice's three, Bob's gate, the gateway's three, keeper, mysql, provider
+
+    def open_ports(addresses: list[str]) -> str:
+        checks = " ".join(f"{ip}:{port}" for ip in addresses for port in (8765, 3128, 8000, 9000, 3306))
+        return bob.sh("for t in " + checks + "; do (timeout 2 bash -c \"</dev/tcp/${t%:*}/${t#*:}\" 2>/dev/null && echo $t) & done; wait")
+
+    own_gate = json.loads(docker("inspect", f"{PREFIX}-{bob.id}-gate", "--format", "{{json .NetworkSettings.Networks}}"))
+    own_gate = own_gate[f"{PREFIX}-{bob.id}-network"]["IPAddress"]
+    assert sorted(open_ports([own_gate]).split()) == [f"{own_gate}:3128", f"{own_gate}:8765"]  # the probe does find open ports
+    assert open_ports([ip for _, ip in targets]) == ""
+    # nor through the gate, which is the one thing it can talk to
+    for _, ip in targets:
+        assert "403" in bob.sh(f"curl -sS -m 5 https://{ip}/ 2>&1") and "403" in bob.sh(f"curl -sS -m 5 -o /dev/null -w '%{{http_code}}' http://{ip}:8765/")
+    for name in ("mysql", "keeper", "gateway", f"{PREFIX}-{alice.id}-gate"):
+        assert "Could not resolve" in bob.sh(f"curl -sS -m 5 --noproxy '*' http://{name}/ 2>&1")
+    assert "No such file" in bob.sh("ls /var/run/docker.sock")
+
+
+def test_the_rooms_share_no_secret(service, alice, bob):
+    env = {user.name: dict(line.split("=", 1) for line in user.sh("env").splitlines() if "=" in line) for user in (alice, bob)}
+    assert env["alice"]["SEAWALL_SERVER_TOKEN"] != env["bob"]["SEAWALL_SERVER_TOKEN"]
+    for name, value in service.secrets.items():
+        assert not any(value.split(":")[-1] in v for user in env.values() for v in user.values()), name
+
+
+def test_the_database_does_not_give_away_a_key(service, alice):
+    dump = service.compose("exec", "-T", "mysql", "sh", "-c", 'mysqldump --hex-blob --no-tablespaces -ugateway -p"$MYSQL_PASSWORD" gateway 2>/dev/null')
+    assert "alice" in dump and KEY not in dump and KEY.encode().hex().upper() not in dump.upper() and PASSWORD not in dump
+    logs = service.compose("logs")
+    assert KEY not in logs and PASSWORD not in logs
+
+
+# --- opening and closing ------------------------------------------------------------------------
+
+
+def test_a_third_user_waits_until_there_is_a_place(service, alice, bob):
+    code = service.compose("exec", "-T", "gateway", "python", "-m", "gateway", "invite")
+    carol = User(service, "carol", code)
+    answer = carol.http.get("/v1/sessions")
+    assert answer.status_code == 503 and answer.json()["error"]["code"] == "all_rooms_taken"
+
+
+def test_a_restart_of_the_gateway_interrupts_nobody(service, alice):
+    session = alice.http.post("/v1/sessions", json={}).json()["id"]
+    before = docker("inspect", alice.container, "--format", "{{.Id}}")
+    service.compose("restart", "gateway")
+    service.compose("up", "-d", "--wait")
+    assert alice.http.get(f"/v1/sessions/{session}").status_code == 200  # still logged in, too
+    assert docker("inspect", alice.container, "--format", "{{.Id}}") == before
+
+
+def test_an_unused_room_closes_and_comes_back_with_everything_in_it(service, alice, bob):
+    sessions = alice.http.get("/v1/sessions").json()["sessions"]
+    deadline = time.monotonic() + IDLE_SECONDS * 2.5
+    while service.rooms():
+        assert time.monotonic() < deadline, "the rooms stayed open"
+        time.sleep(0.5)
+    started = time.monotonic()
+    assert alice.http.get("/v1/files/content", params={"path": "diary/secret.txt"}).content == b"alice's secret\n"
+    print(f"\nopening a room again took {time.monotonic() - started:.1f} s")
+    assert alice.http.get("/v1/sessions").json()["sessions"] == sessions
+    session = next(s["id"] for s in sessions if s["title"] == "alice's work")
+    alice.enter()
+    assert alice.ask(session, "RUN cat loud.txt") == "ALICE'S SECRET"
+
+
+def test_a_site_the_user_adds_can_be_reached_from_their_room_only(alice, bob):
+    look = "curl -sS -m 15 -o /dev/null -w '%{http_code}' https://docs.python.org/3/ 2>&1"
+    assert "403" in alice.sh(look)
+    alice.http.put("/api/sites", json={"hosts": ["docs.python.org"]}).raise_for_status()
+    alice.enter()
+    assert alice.sh(look) == "200" and "403" in bob.sh(look)
+
+
+def test_deleting_an_account_leaves_nothing_and_harms_nobody(service, alice, bob):
+    bob.http.put("/v1/files/content", params={"path": "bobs.txt", "overwrite": "1"}, content=b"bob").raise_for_status()
+    assert alice.http.request("DELETE", "/api/me", json={"password": PASSWORD}).status_code == 204
+    left = "\n".join(docker(*listing, "--filter", f"label={PREFIX}.room={alice.id}") for listing in (
+        ("ps", "-aq"), ("volume", "ls", "-q"), ("network", "ls", "-q")))
+    assert left.strip() == ""
+    assert service.sql("SELECT COUNT(*) FROM users WHERE username = 'alice'") == "0"
+    assert alice.http.get("/api/me").status_code == 401
+    assert bob.http.get("/v1/files/content", params={"path": "bobs.txt"}).content == b"bob"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-s", "-p", "no:cacheprovider", *sys.argv[1:]]))

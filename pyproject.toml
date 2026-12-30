@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "seawall-gateway"
+version = "0.1.0"
+description = "Accounts in front of Seawall: a closed-in container for every user"
+license = "MIT"
+requires-python = ">=3.13"
+dependencies = [
+    "asyncmy>=0.2.11",
+    "alembic>=1.20",
+    "argon2-cffi>=25.1",
+    "cryptography>=51",
+    "docker>=7.2",
+    "fastapi>=0.170",
+    "httpx>=0.29",
+    "pydantic-settings>=2.16",
+    "sqlalchemy[asyncio]>=2.1",
+    "uvicorn>=0.58",
+]
+
+[dependency-groups]
+dev = ["pytest>=9", "pytest-asyncio>=1.5", "ruff>=0.16"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gateway", "src/keeper"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+ignore = ["B008"]    # FastAPI's Depends() in a default argument is meant to be there
