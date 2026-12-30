@@ -50,6 +50,16 @@ async def test_the_model_can_be_changed_without_the_key(gateway):
     assert (spec["model_name"], spec["model_api_key"]) == ("m-2", GOOD_KEY)
 
 
+async def test_the_models_of_a_key_can_be_listed_before_and_after_it_is_saved(gateway):
+    alice = await gateway.user("alice", key=False)
+    assert (await alice.post("/api/models", json={"provider": "test", "key": GOOD_KEY})).json() == {"models": ["m-1", "m-2"]}
+    assert code(await alice.post("/api/models", json={"provider": "test", "key": "sk-wrong-key"})) == (422, "key_refused")
+    assert code(await alice.post("/api/models", json={"provider": "test"})) == (422, "key_needed")
+    await alice.put("/api/key", json=KEY)
+    assert (await alice.post("/api/models", json={"provider": "test"})).json() == {"models": ["m-1", "m-2"]}
+    assert code(await alice.post("/api/models", json={"provider": "other"})) == (422, "key_needed")
+
+
 async def test_a_key_moved_to_another_users_row_cannot_be_used(gateway):
     """Someone who can write to the database must not be able to spend another user's key."""
     await gateway.user("alice")
@@ -63,15 +73,34 @@ async def test_a_key_moved_to_another_users_row_cannot_be_used(gateway):
     assert gateway.keeper.specs == {}
 
 
-async def test_sites_are_whole_public_names(gateway):
+async def test_the_web_is_open_until_the_user_makes_a_list(gateway):
+    alice = await gateway.user("alice")
+    assert (await alice.get("/api/network")).json() == {"mode": "open", "hosts": []}
+    await alice.get("/v1/sessions")
+    spec = next(iter(gateway.keeper.specs.values()))
+    assert (spec["network"], spec["sites"]) == ("open", [])
+
+    saved = await alice.put("/api/network", json={"mode": "list", "hosts": ["GitHub.com ", "docs.python.org", "github.com."]})
+    assert saved.json() == {"mode": "list", "hosts": ["docs.python.org", "github.com"]} == (await alice.get("/api/network")).json()
+    await alice.get("/v1/sessions")
+    spec = next(iter(gateway.keeper.specs.values()))
+    assert (spec["network"], spec["sites"]) == ("list", ["docs.python.org", "github.com"])
+
+    # switching back and forth does not lose the list
+    assert (await alice.put("/api/network", json={"mode": "open"})).json() == {"mode": "open", "hosts": ["docs.python.org", "github.com"]}
+    await alice.get("/v1/sessions")
+    assert next(iter(gateway.keeper.specs.values()))["sites"] == []
+
+
+async def test_listed_sites_are_whole_public_names(gateway):
     alice = await gateway.user("alice", key=False)
-    saved = await alice.put("/api/sites", json={"hosts": ["GitHub.com ", "docs.python.org", "github.com."]})
-    assert saved.json() == {"hosts": ["docs.python.org", "github.com"]} == (await alice.get("/api/sites")).json()
+    await alice.put("/api/network", json={"mode": "list", "hosts": ["github.com"]})
     for bad in ("localhost", "10.0.0.1", "169.254.169.254", ".com", "*.github.com", ".github.com", "github", "a b.com", "x.local",
                 "mysql", "metadata.google.internal", "https://github.com", "github.com/x", "github.com:22", "a,b.com", "[::1]", ""):
-        assert code(await alice.put("/api/sites", json={"hosts": [bad]})) == (422, "bad_host"), bad
-    assert code(await alice.put("/api/sites", json={"hosts": [f"a{n}.com" for n in range(21)]})) == (422, "invalid_request")
-    assert (await alice.get("/api/sites")).json() == {"hosts": ["docs.python.org", "github.com"]}
+        assert code(await alice.put("/api/network", json={"mode": "list", "hosts": [bad]})) == (422, "bad_host"), bad
+    for wrong in ({"mode": "list", "hosts": [f"a{n}.com" for n in range(21)]}, {"mode": "all"}, {"hosts": []}):
+        assert code(await alice.put("/api/network", json=wrong)) == (422, "invalid_request")
+    assert (await alice.get("/api/network")).json() == {"mode": "list", "hosts": ["github.com"]}
 
 
 # --- the vault ----------------------------------------------------------------------------------

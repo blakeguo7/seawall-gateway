@@ -2,16 +2,19 @@
   "deepseek": {
     "name": "DeepSeek",
     "base_url": "https://api.deepseek.com/v1",
-    "example_model": "deepseek-chat"
+    "example_model": "deepseek-chat",
+    "key_url": "https://platform.deepseek.com/api_keys"
   },
   "qwen": {
     "name": "Qwen",
     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "example_model": "qwen-plus"
+    "example_model": "qwen-plus",
+    "key_url": "https://bailian.console.aliyun.com/"
   },
   "glm": {
     "name": "GLM",
     "base_url": "https://open.bigmodel.cn/api/paas/v4",
-    "example_model": "glm-5"
+    "example_model": "glm-5",
+    "key_url": "https://open.bigmodel.cn/usercenter/apikeys"
   }
 }

@@ -57,8 +57,9 @@ class RoomSpec:
     server_token: str
     model_base_url: str
     model_name: str
-    model_api_key: str
-    sites: list[str]
+    model_api_key: str  # goes to the gate, never into the container where the agent works
+    network: str  # "open" or "list"
+    sites: list[str]  # allowed besides the usual ones when the network is a list
 
 
 class RoomKeeper:
@@ -170,7 +171,13 @@ class RoomKeeper:
         gate = self.docker.containers.create(
             limits.gate_image, name=names["gate"], labels=labels, **self._closed_in(cpus=0.5, memory_mb=128, processes=64, tmp_mb=16),
             network=limits.doors_network,
-            environment={"GATE_SEAWALL": f"{seawall_ip}:8765", "GATE_EXTRA_HOSTS": ",".join(spec.sites)},
+            environment={
+                "GATE_SEAWALL": f"{seawall_ip}:8765",
+                "GATE_MODEL_URL": spec.model_base_url,
+                "GATE_MODEL_KEY": spec.model_api_key,
+                "GATE_NETWORK": spec.network,
+                "GATE_EXTRA_HOSTS": ",".join(spec.sites),
+            },
         )
         network.connect(gate, ipv4_address=gate_ip)
         gate.start()
@@ -186,12 +193,12 @@ class RoomKeeper:
             environment={
                 "SEAWALL_SERVER_TOKEN": spec.server_token,
                 "SEAWALL_PROFILE": "openai-compatible",
-                "SEAWALL_BASE_URL": spec.model_base_url,
+                "SEAWALL_BASE_URL": f"http://{gate_ip}:8766/v1",  # the gate adds the key
                 "SEAWALL_MODEL": spec.model_name,
-                "SEAWALL_OPENAI_API_KEY": spec.model_api_key,
+                "SEAWALL_OPENAI_API_KEY": "kept-by-the-gate",
                 "SEAWALL_WEB_PROXY": proxy,
                 **{name: proxy for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")},
-                **{name: "localhost,127.0.0.1" for name in ("NO_PROXY", "no_proxy")},
+                **{name: f"localhost,127.0.0.1,{gate_ip}" for name in ("NO_PROXY", "no_proxy")},
             },
             **({"runtime": limits.runtime} if limits.runtime else {}),
         )

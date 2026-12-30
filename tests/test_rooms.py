@@ -62,11 +62,25 @@ async def test_what_is_not_on_the_list_is_not_passed_on(gateway, method, path):
 
 async def test_new_sessions_come_without_the_tools_that_cannot_work(gateway):
     alice = await gateway.user("alice")
-    await alice.post("/v1/sessions", json={"title": "x", "disallowed_tools": ["bash"]})
+    await alice.post("/v1/sessions", json={"title": "x", "disallowed_tools": ["bash"], "permission_mode": "full_auto"})
+    first = json.loads(next(iter(gateway.keeper.rooms.values())).seen[-1]["body"])
+    assert (first["title"], first["permission_mode"], first["disallowed_tools"][0]) == ("x", "full_auto", "bash")
+    assert "cron_create" in first["disallowed_tools"] and "web_search" not in first["disallowed_tools"]
+    await alice.put("/api/network", json={"mode": "list"})
     await alice.post("/v1/sessions")
-    first, second = (json.loads(s["body"]) for s in next(iter(gateway.keeper.rooms.values())).seen)
-    assert first["title"] == "x" and first["disallowed_tools"][0] == "bash" and "web_search" in first["disallowed_tools"]
-    assert "web_search" in second["disallowed_tools"]
+    assert "web_search" in json.loads(next(iter(gateway.keeper.rooms.values())).seen[-1]["body"])["disallowed_tools"]
+
+
+async def test_a_session_can_be_changed_but_only_a_session(gateway):
+    alice = await gateway.user("alice")
+    answer = await alice.patch(SESSION, json={"permission_mode": "full_auto"})
+    assert json.loads(answer.json()["got"]) == {"permission_mode": "full_auto"}
+    assert (await alice.patch("/v1/sessions", json={})).status_code == 404
+    assert (await alice.patch("/v1/files/content?path=x", json={})).status_code == 404
+
+
+async def test_bad_session_requests_do_not_get_through(gateway):
+    alice = await gateway.user("alice")
     assert code(await alice.post("/v1/sessions", content=b"[1]")) == (422, "invalid_request")
     assert code(await alice.post("/v1/sessions", content=b"{")) == (400, "invalid_json")
     assert code(await alice.post("/v1/sessions", content=b" " * 70_000)) == (413, "body_too_large")
@@ -120,7 +134,7 @@ async def test_a_room_opens_once_however_many_requests_arrive_together(gateway):
 
 async def test_the_room_is_made_from_the_users_own_settings(gateway):
     alice = await gateway.user("alice")
-    await alice.put("/api/sites", json={"hosts": ["github.com"]})
+    await alice.put("/api/network", json={"mode": "list", "hosts": ["github.com"]})
     await alice.get(SESSION)
     spec = next(iter(gateway.keeper.specs.values()))
     assert spec["sites"] == ["github.com"] and spec["model_name"] == "m-1" and spec["model_base_url"].endswith("/v1")
@@ -208,10 +222,11 @@ async def test_new_settings_close_the_room_but_never_under_a_running_task(gatewa
     await alice.get(SESSION)
     room = next(iter(gateway.keeper.rooms.values()))
     room.running = 1
-    assert code(await alice.put("/api/sites", json={"hosts": ["github.com"]})) == (409, "busy")
-    assert (await alice.get("/api/sites")).json() == {"hosts": []}
+    change = {"mode": "list", "hosts": ["github.com"]}
+    assert code(await alice.put("/api/network", json=change)) == (409, "busy")
+    assert (await alice.get("/api/network")).json() == {"mode": "open", "hosts": []}
     room.running = 0
-    assert (await alice.put("/api/sites", json={"hosts": ["github.com"]})).status_code == 200
+    assert (await alice.put("/api/network", json=change)).status_code == 200
     assert gateway.rooms.open_rooms() == 0
     await alice.get(SESSION)
     assert next(iter(gateway.keeper.specs.values()))["sites"] == ["github.com"]

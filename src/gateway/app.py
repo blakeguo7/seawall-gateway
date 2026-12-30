@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Request
@@ -12,6 +12,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
+from starlette.responses import Response
+from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gateway import auth, own_settings, proxy
@@ -67,8 +69,30 @@ def create_app(settings: Settings | None = None, *, keeper: Keeper | None = None
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    if settings.web_dir.is_dir():
+        app.mount("/", WebPage(directory=settings.web_dir, html=True))  # last: it takes every path that is left
     app.add_middleware(PrivateByDefault)
     return app
+
+
+class WebPage(StaticFiles):
+    """The built web page (``web/``)."""
+
+    # Scripts, styles and pictures from here only. That also covers what the agent writes: a picture in
+    # its answer that lies on another server would tell that server whatever its address contains.
+    POLICY = (
+        "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'"
+    )
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Content-Security-Policy"] = self.POLICY
+        response.headers["Referrer-Policy"] = "no-referrer"
+        # The build gives every file in assets/ a name that changes with its content.
+        lasting = "/assets/" in str(args[0]).replace("\\", "/")
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if lasting else "no-cache"
+        return response
 
 
 class PrivateByDefault:

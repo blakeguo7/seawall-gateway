@@ -81,9 +81,9 @@ async def test_another_sites_page_cannot_act_for_a_logged_in_user(gateway):
     browser = gateway.client()
     await browser.post("/api/login", json={"username": "alice", "password": PASSWORD})
     for headers in ({"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}, {}):
-        assert code(await browser.put("/api/sites", json={"hosts": []}, headers=headers)) == (403, "other_site")
+        assert code(await browser.put("/api/network", json={"mode": "open"}, headers=headers)) == (403, "other_site")
     for headers in ({"Origin": gateway.url}, {"Sec-Fetch-Site": "same-origin"}):
-        assert (await browser.put("/api/sites", json={"hosts": []}, headers=headers)).status_code == 200
+        assert (await browser.put("/api/network", json={"mode": "open"}, headers=headers)).status_code == 200
 
 
 async def test_changing_the_password_logs_out_everywhere_else(gateway):
@@ -127,7 +127,7 @@ async def test_the_database_holds_nothing_that_logs_anyone_in(gateway):
 
 async def test_deleting_the_account_takes_everything_with_it(gateway):
     alice = await gateway.user("alice")
-    await alice.put("/api/sites", json={"hosts": ["github.com"]})
+    await alice.put("/api/network", json={"mode": "list", "hosts": ["github.com"]})
     await alice.get("/v1/sessions")
     assert code(await alice.request("DELETE", "/api/me", json={"password": "wrong"})) == (403, "bad_credentials")
 

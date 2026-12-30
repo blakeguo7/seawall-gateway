@@ -28,17 +28,17 @@ router = APIRouter(tags=["seawall"])
 SESSION = r"sessions/[0-9a-f]{12}"
 OPEN_TO_USERS = [  # everything else (/v1/status) is the gateway's business
     (method, re.compile(path)) for method, path in (
-        ("GET", "sessions"), ("POST", "sessions"), ("GET", SESSION), ("DELETE", SESSION),
+        ("GET", "sessions"), ("POST", "sessions"), ("GET", SESSION), ("PATCH", SESSION), ("DELETE", SESSION),
         ("GET", f"{SESSION}/messages"), ("POST", f"{SESSION}/messages"), ("POST", f"{SESSION}/interrupt"),
         ("GET", f"{SESSION}/events"), ("GET", f"{SESSION}/runs"), ("GET", f"{SESSION}/audit"),
         ("GET", f"{SESSION}/approvals"), ("POST", f"{SESSION}/approvals/[0-9a-f]{{1,32}}"),
         ("GET", "files"), ("GET", "files/content"), ("PUT", "files/content"),
     )
 ]
-# Tools that cannot work inside a room: there is no scheduler, no search engine on the list of allowed
-# hosts, and no key for pictures. Without them the model does not waste a step on trying.
+# Tools that cannot work inside a room: there is no scheduler, and no key for pictures. Without them the
+# model does not waste a step on trying. Searching the web needs a network that is open.
 USELESS_TOOLS = [
-    "web_search", "image_generation", "image_to_text", "cron_create", "cron_delete", "cron_list", "cron_toggle",
+    "image_generation", "image_to_text", "cron_create", "cron_delete", "cron_list", "cron_toggle",
     "remote_trigger", "mcp_auth", "config",
 ]
 TO_SEAWALL = ("accept", "content-type", "content-length", "last-event-id", "range")
@@ -73,7 +73,7 @@ class Relay(StreamingResponse):
             await self._upstream.aclose()
 
 
-async def _new_session(request: Request) -> bytes:
+async def _new_session(request: Request, *, can_search: bool) -> bytes:
     """The body of ``POST /v1/sessions``, with the tools that cannot work taken out."""
     raw = b""
     async for chunk in request.stream():
@@ -86,11 +86,13 @@ async def _new_session(request: Request) -> bytes:
         raise Problem(400, "invalid_json", "the body is not valid JSON") from exc
     if not isinstance(spec, dict) or not isinstance(spec.get("disallowed_tools", []), list):
         raise Problem(422, "invalid_request", "the body must be an object, and disallowed_tools a list")
-    spec["disallowed_tools"] = [*spec.get("disallowed_tools", []), *USELESS_TOOLS]
+    spec["disallowed_tools"] = [
+        *spec.get("disallowed_tools", []), *USELESS_TOOLS, *([] if can_search else ["web_search"]),
+    ]
     return json.dumps(spec).encode()
 
 
-@router.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+@router.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def pass_on(path: str, request: Request, me: Me, s: Services = Depends(services)) -> Response:
     if not any(request.method == method and allowed.fullmatch(path) for method, allowed in OPEN_TO_USERS):
         raise Problem(404, "not_found", "there is nothing here")
@@ -101,7 +103,7 @@ async def pass_on(path: str, request: Request, me: Me, s: Services = Depends(ser
     if not declared.isdigit() or int(declared) > s.settings.max_upload_bytes:
         raise Problem(413, "body_too_large", f"requests are limited to {s.settings.max_upload_bytes} bytes")
     watching = path.endswith("/events") or (is_message and "text/event-stream" in request.headers.get("accept", ""))
-    has_body = request.method in ("POST", "PUT")
+    has_body = request.method in ("POST", "PUT", "PATCH")
     headers = {
         name: request.headers[name] for name in TO_SEAWALL
         if name in request.headers and (has_body or not name.startswith("content-"))
@@ -109,7 +111,7 @@ async def pass_on(path: str, request: Request, me: Me, s: Services = Depends(ser
     headers["accept-encoding"] = "identity"
     content: bytes | AsyncIterator[bytes] | None = None
     if request.method == "POST" and path == "sessions":
-        content = await _new_session(request)
+        content = await _new_session(request, can_search=me.network == "open")
         headers["content-length"], headers["content-type"] = str(len(content)), "application/json"
     elif has_body:
         content = request.stream()

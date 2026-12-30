@@ -17,7 +17,7 @@ import httpx
 from sqlalchemy import select, update
 
 from gateway.config import Provider, Settings
-from gateway.db import Database, ModelKey, RoomRecord, Site, now
+from gateway.db import Database, ModelKey, RoomRecord, Site, User, now
 from gateway.errors import Problem
 from gateway.security import SealError, Vault
 
@@ -175,6 +175,7 @@ class Rooms:
     async def _spec(self, user_id: int) -> dict[str, Any]:
         async with self._db.begin() as db:
             key = await db.get(ModelKey, user_id)
+            network = await db.scalar(select(User.network).where(User.id == user_id))
             sites = list(await db.scalars(select(Site.host).where(Site.user_id == user_id).order_by(Site.host)))
         if key is None or key.provider not in self._providers:
             raise Problem(409, "no_key", "save an API key for a model first")
@@ -188,7 +189,8 @@ class Rooms:
             "model_base_url": self._providers[key.provider].base_url,
             "model_name": key.model,
             "model_api_key": secret,
-            "sites": sites,
+            "network": network,
+            "sites": sites if network == "list" else [],
         }
 
     async def _take_place(self, user_id: int) -> None:
