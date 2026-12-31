@@ -41,6 +41,11 @@ LETS_ENCRYPT_TERMS=
 SITE={chosen.site}
 CERTIFICATE_PROFILE={profile}
 COMPOSE_FILE=compose.yaml:compose.server.yaml
+
+# Backups (ops/backup.py), such as gs:my-bucket:/ or a folder. Without BACKUP_PASSWORD nobody can read them,
+# you included: keep a copy of it together with the copy of MASTER_KEYS.
+BACKUP_REPOSITORY=
+BACKUP_PASSWORD={secrets.token_hex(24)}
 """
 text = f"""\
 # Made by scripts/setup.py. Keep a copy in a safe place, away from the database's backups: without
@@ -59,7 +64,7 @@ DOCS={"true" if local else "false"}
 # IDLE_MINUTES=15
 # ROOM_CPUS=1
 # ROOM_MEMORY_MB=1024
-# On a Linux server prepared for them (see Seawall's docs/container.md):
+# On a Linux server prepared for them (README.md): a kernel of its own for each user, and disk limits
 # ROOM_RUNTIME=runsc
 # ROOM_FILES_SIZE=5g
 # ROOM_STATE_SIZE=1g

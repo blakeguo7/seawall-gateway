@@ -92,7 +92,68 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 
 服务器上比自己电脑上多了一个 Nginx，它站在最前面：负责 HTTPS，自己申请证书，快到期了自己换新的，再把请求转给网关。
 
-**让别人进来之前，还要在服务器上装好 gVisor 和硬盘上限，再测一遍**，做法见 Seawall 的 [docs/container.md](https://github.com/blakeguo7/seawall/blob/main/docs/container.md)。没有它们的时候，一个用户能占满整块硬盘。
+**让别人进来之前，还要做完下面三节：隔离和硬盘上限、备份、报警。** 没有硬盘上限的时候，一个用户能占满整块硬盘。
+
+---
+
+## 更强的隔离和硬盘上限
+
+- **gVisor** 给每个用户的容器一个自己的内核。普通容器和服务器共用一个内核，内核要是有漏洞，就可能从容器里跑出来。按[官方步骤](https://gvisor.dev/docs/user_guide/install/)装好 `runsc`，再执行 `sudo runsc install` 和 `sudo systemctl reload docker`。
+- **硬盘上限**要求 Docker 的数据放在一块单独的 XFS 硬盘上。加一块空硬盘，然后：
+
+  ```bash
+  sudo ops/disk.sh /dev/disk/by-id/google-seawall-data
+  ```
+
+两样都准备好以后，在 `.env` 里加上这三行，再执行 `docker compose up -d --wait`：
+
+```
+ROOM_RUNTIME=runsc
+ROOM_FILES_SIZE=5g
+ROOM_STATE_SIZE=1g
+```
+
+最后测一遍，它会真的去试能不能跑出来、能不能写爆硬盘：
+
+```bash
+sudo SEAWALL_E2E_SERVER=1 python scripts/test_service_e2e.py
+```
+
+已经有的用户，硬盘上限不会自动加上，因为上限是在第一次建数据卷的时候定的。
+
+---
+
+## 备份
+
+每天夜里 3:30（北京时间）备份一次：数据库、每个用户的文件和聊天记录。用的是 [restic](https://restic.net)，存之前先加密，每次只传有变化的部分，保留 30 天。每次备份完，程序会取回来对一遍，对不上就算失败。
+
+1. 在 `.env` 里写上 `BACKUP_REPOSITORY`，比如 `gs:my-bucket:/`（Google Cloud Storage）或者一个文件夹。
+2. 执行 `sudo ops/install.sh`，它会设好每天的备份和每五分钟一次的检查。
+
+| 想做什么 | 命令 |
+| --- | --- |
+| 马上备份一次 | `sudo python3 ops/backup.py run` |
+| 看有哪些备份 | `sudo python3 ops/backup.py list` |
+| 取出来找一个文件 | `sudo python3 ops/backup.py fetch 文件夹` |
+| 全部恢复 | `sudo python3 ops/backup.py restore` |
+
+换新服务器的时候，先照上面装好，把旧的 `.env` 复制过去，再执行 `restore`。
+
+**`BACKUP_PASSWORD` 和 `MASTER_KEYS` 要在别的地方另存一份。** 它们只在 `.env` 里，不在备份里。服务器没了，又没有这两样，备份就打不开。
+
+---
+
+## 报警
+
+`ops/watch.py` 每五分钟看一次：硬盘、内存、各个容器、备份、证书。结果在 `/api/status`，正常是 200，有问题是 503，并写出是哪一项。详细的原因看 `journalctl -u seawall-watch`。
+
+邮件由谷歌来发：它每五分钟访问一次这个地址，不正常就给你发邮件。这样连整台服务器都停了的时候，也有人通知你。
+
+在谷歌云上，备份的存储桶、单独的硬盘和报警邮件可以一次设好，在 Cloud Shell 里执行：
+
+```bash
+bash ops/google-cloud.sh 项目的ID
+```
 
 ---
 
@@ -149,6 +210,7 @@ Claude 和 OpenAI 有地区限制：服务器要在它们支持的地区，用�
 | 11 | `web/src/pages/Chat.tsx`、`Composer.tsx` | 对话和输入框 |
 | 12 | `web/src/explain.ts` | 页面上的提示：怎么把厂商的英文报错变成一句中文 |
 | 13 | `nginx/nginx.conf.template` | 证书怎么来，请求怎么转，怎么把用户真正的 IP 告诉网关 |
+| 14 | `ops/backup.py`、`ops/watch.py` | 数据库正在写的时候怎么备份才不会坏，报警为什么要从外面查 |
 
 ---
 
@@ -178,6 +240,7 @@ cd web && npm install && npm run dev
 | `GET /api/me`，`POST /api/me/password` | 我是谁；改密码，同时让别的设备都退出 |
 | `DELETE /api/me` | 删除账号，连同容器、文件、聊天记录和 key，不能恢复 |
 | `GET /api/providers` | 可以选哪些模型厂商 |
+| `GET /api/status` | 服务器好不好，给外面的监控用，不用登录 |
 | `GET`、`PUT`、`DELETE /api/key` | 自己的 key。保存以后只能看到最后 4 位 |
 | `POST /api/models` | 这个 key 能用哪些模型，由厂商回答 |
 | `GET`、`PUT /api/network` | agent 能访问哪些网站：`mode` 是 `open`（所有公开的网站）或 `list`（只有名单里的），`hosts` 是名单，最多 20 个 |
@@ -215,7 +278,7 @@ docker compose exec gateway python -m gateway set-password 用户名
 
 每分钟能发多少次请求这类设置在 `src/gateway/config.py`。
 
-**`MASTER_KEYS` 一定要单独备份。** 丢了它，数据库里的 key 就再也解不开。它和数据库备份也不要放在一起，两样都拿到的人能看到所有 key。
+**`MASTER_KEYS` 一定要单独备份。** 丢了它，数据库里的 key 就再也解不开。它和数据库的备份也不要放在一起，两样都拿到的人能看到所有 key。
 
 ---
 

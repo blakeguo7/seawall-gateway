@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     idle_minutes: float = 15  # a room nobody uses is closed after this
     evict_minutes: float = 5  # when all rooms are taken, one unused for this long makes place
 
+    status_file: Path | None = None  # where ops/watch.py writes how the server is
+
     login_days: int = 30
     cookie_secure: bool = True  # False only to try it over plain http
     docs: bool = False  # FastAPI's own pages about the API, at /docs

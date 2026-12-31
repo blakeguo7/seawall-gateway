@@ -44,6 +44,8 @@ services:
     networks: [front]
     environment:
       FORWARDED_ALLOW_IPS: 10.207.0.2    # only nginx may say who the client is
+      GATEWAY_STATUS_FILE: /status/status.json    # written by ops/watch.py
+    volumes: ["/var/lib/seawall/status:/status:ro"]
 
 networks:
   front:    # ip_range keeps everybody else away from the address of nginx
