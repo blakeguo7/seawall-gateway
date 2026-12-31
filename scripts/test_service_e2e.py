@@ -29,10 +29,11 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT = PREFIX = "seawall-e2e"
 PASSWORD, KEY = "correct horse battery", "sk-e2e-0123456789-SECRET"
 IDLE_SECONDS = 20
 ON_SERVER = os.environ.get("SEAWALL_E2E_SERVER", "")
+# On a server another name each time: Docker does not limit a volume whose name it has had before.
+PROJECT = PREFIX = "seawall-e2e" + (f"-{secrets.token_hex(2)}" if ON_SERVER else "")
 PROTECTIONS = {
     **({"ROOM_RUNTIME": "runsc"} if ON_SERVER else {}),
     **({"ROOM_FILES_SIZE": "300m", "ROOM_STATE_SIZE": "100m"} if ON_SERVER == "1" else {}),
@@ -339,7 +340,7 @@ def test_the_database_does_not_give_away_a_key(service, alice):
 @pytest.mark.skipif(not ON_SERVER, reason="needs a Linux server with gVisor")
 def test_on_a_server_every_user_has_a_kernel_of_their_own(alice):
     assert "gvisor" in alice.sh("uname -r")
-    many = alice.sh("for i in $(seq 400); do sleep 3 & done; ls /proc | grep -c '^[0-9]'")
+    many = alice.sh("for i in $(seq 400); do sleep 60 & done; ls /proc | grep -c '^[0-9]'; pkill sleep")
     assert int(many.split()[-1]) > 300 and alice.http.get("/v1/sessions").status_code == 200
 
 
@@ -448,6 +449,8 @@ def test_a_backup_brings_everything_back_even_to_an_empty_server(service, alice,
     assert bob.http.get("/api/me").json()["username"] == "bob"  # still logged in, and the key can still be opened:
     assert bob.http.get("/v1/files/content", params={"path": "kept.txt"}).content == b"bob's file"
     assert bob.http.get(f"/v1/sessions/{talk}/messages").json() == said
+    if ON_SERVER == "1":  # the new volumes have the old names; see Backup.create
+        assert "No space left" in bob.sh("head -c 400M /dev/zero 2>&1 > /home/agent/big; rm /home/agent/big")
     assert bob.ask(talk, "RUN cat ../kept.txt kept.txt 2>/dev/null").endswith("bob's file")
     assert alice.http.get("/v1/sessions").json()["sessions"] == talks
     assert alice.http.get("/v1/files/content", params={"path": "newer.txt"}).status_code == 404

@@ -169,10 +169,7 @@ if os.path.exists("{DATABASE}"):
             call(["docker", "rm", "-f", *rooms])
         if networks := lines(["docker", "network", "ls", "-q", "--filter", f"label={self.label}"]):
             call(["docker", "network", "rm", *networks])
-        for name in set(volumes) - set(self.volumes()):
-            user, part = name.removeprefix(f"{self.prefix}-").split("-")
-            size = ["--opt", f"size={self.sizes[part]}"] if self.sizes[part] else []
-            call(["docker", "volume", "create", "--label", f"{self.label}={user}", *size, name])
+        self.create(sorted(set(volumes) - set(self.volumes())))
         self.restic("restore", f"{snapshot}:/data", "--target", "/data", "--delete", volumes=volumes, writable=True)
         for name in volumes:
             if name.endswith("-state"):
@@ -187,6 +184,32 @@ if os.path.exists("{COPY}"): os.replace("{COPY}", "{DATABASE}")
         call([*COMPOSE, "exec", "-T", "mysql", "sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -ugateway gateway'],
              input=self.service("cat gateway.sql && rm gateway.sql"))
         call([*COMPOSE, "up", "-d", "--wait"])
+
+
+    def create(self, volumes: list[str]) -> None:
+        """Make users' volumes with their limits, and make sure that the limits hold.
+
+        Docker forgets to limit a volume that has the name of one it deleted since it was started.
+        """
+        for attempt in range(2):
+            for name in volumes:
+                user, part = name.removeprefix(f"{self.prefix}-").split("-")
+                size = ["--opt", f"size={self.sizes[part]}"] if self.sizes[part] else []
+                call(["docker", "volume", "create", "--label", f"{self.label}={user}", *size, name])
+            if all(self.is_limited(name) for name in volumes):
+                return
+            if attempt == 0:
+                call(["docker", "volume", "rm", *volumes])
+                call(["systemctl", "restart", "docker"])
+        raise Failed("Docker does not limit the size of the volumes, although .env says so")
+
+    def is_limited(self, volume: str) -> bool:
+        size = self.sizes[volume.rsplit("-", 1)[1]].lower().removesuffix("b")
+        if not size:
+            return True
+        wanted = float(size.rstrip("kmgt")) * 1024 ** " kmgt".index(size[-1] if size[-1] in "kmgt" else " ")
+        shown = call(["docker", "run", "--rm", "--network", "none", "-v", f"{volume}:/x", "--entrypoint", "df", RESTIC, "-P", "-k", "/x"])
+        return int(shown.stdout.split()[-5]) * 1024 <= wanted * 1.01
 
 
 def report(result: dict[str, object]) -> None:
