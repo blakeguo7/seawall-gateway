@@ -336,6 +336,21 @@ def test_the_database_does_not_give_away_a_key(service, alice):
     assert KEY not in logs and PASSWORD not in logs
 
 
+@pytest.mark.skipif(not ON_SERVER, reason="needs a Linux server with gVisor")
+def test_on_a_server_every_user_has_a_kernel_of_their_own(alice):
+    assert "gvisor" in alice.sh("uname -r")
+
+
+@pytest.mark.skipif(ON_SERVER != "1", reason="needs a Linux server whose Docker data is on XFS with pquota")
+def test_a_user_who_fills_their_disk_stops_only_themselves(alice, bob):
+    for place in ("/home/agent", "/state"):
+        assert "No space left" in alice.sh(f"head -c 400M /dev/zero 2>&1 > {place}/big")
+        assert int(alice.sh(f"stat -c %s {place}/big")) <= 300 * 1024 ** 2
+        assert alice.http.get("/v1/sessions").status_code == 200  # Seawall itself goes on
+        assert bob.sh(f"head -c 50M /dev/zero > {place}/some && stat -c %s {place}/some && rm {place}/some") == str(50 * 1024 ** 2)
+        alice.sh(f"rm {place}/big")
+
+
 # --- opening and closing ------------------------------------------------------------------------
 
 
