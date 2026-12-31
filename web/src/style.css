@@ -85,7 +85,7 @@ dialog::backdrop { background: #00000066; }
 .quiet { display: inline-flex; align-items: center; gap: .15rem; font-size: .875rem; color: var(--faint); text-decoration: none; }
 .quiet:hover { color: var(--ink); }
 .segments { display: flex; padding: 3px; border-radius: 12px; background: var(--soft); }
-.segments button { flex: 1; border: 0; border-radius: 9px; height: 2.1rem; color: var(--faint); }
+.segments button { flex: 1 1 auto; padding: 0 .4rem; border: 0; border-radius: 9px; height: 2.1rem; color: var(--faint); }
 .segments button[aria-checked=true] { background: light-dark(#fff, #444); color: var(--ink); box-shadow: 0 1px 3px #0000001f; }
 
 /* the frame */

@@ -167,13 +167,22 @@ class FakeKeeper:
             await self._stop(user_id)
 
 
+PICKY_MODELS = ["gpt-6.2-sol", "gpt-10-x", "gpt-4o", "gpt-6-realtime", "gpt-5-chat-latest", "gpt-image-2", "o3", "text-embedding-3", "whisper-1"]
+
+
 async def provider(request: Request):
     """A model provider that knows one good key."""
     given = request.headers.get("authorization")
     if request.url.path == "/down/models":
         return JSONResponse({}, 500)
+    if request.url.path == "/elsewhere/models":
+        return JSONResponse({"error": {"message": "Country, region, or territory not supported"}}, 403)
     if given != f"Bearer {GOOD_KEY}":
         return JSONResponse({}, 401)
+    if request.url.path == "/picky/models":
+        if request.headers.get("x-version") != "7":
+            return JSONResponse({}, 400)
+        return JSONResponse({"data": [{"id": id_} for id_ in PICKY_MODELS]})
     return JSONResponse({"data": [{"id": "m-2"}, {"id": "m-1"}, {"id": "not a model name"}, {"id": 7}]})
 
 
@@ -225,10 +234,14 @@ async def make_gateway(database_url, tmp_path):
             await connection.execute(table.delete())
     opened: list[Any] = []
     async with served(Starlette(routes=[Route("/{path:path}", provider)])) as provider_url:
+        shipped = json.loads(Settings.model_fields["providers_file"].default.read_text())
         providers = tmp_path / "providers.json"
         providers.write_text(json.dumps({
             "test": {"name": "Test", "base_url": f"{provider_url}/v1", "example_model": "m-1"},
             "other": {"name": "Other", "base_url": f"{provider_url}/v1", "example_model": "m-1"},
+            "picky": {"name": "Picky", "base_url": f"{provider_url}/picky", "example_model": "m-1", "api": "openai-responses",
+                      "headers": {"x-version": "7"}, "usable_models": shipped["openai"]["usable_models"]},
+            "elsewhere": {"name": "Elsewhere", "base_url": f"{provider_url}/elsewhere", "example_model": "m-1"},
             "down": {"name": "Down", "base_url": f"{provider_url}/down", "example_model": "m-1"},
         }))
 

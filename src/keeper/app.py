@@ -34,6 +34,7 @@ class SpecIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     server_token: Annotated[str, Word, Field(min_length=16)]
+    model_api: Literal["openai-compatible", "openai-responses", "claude-api"]
     model_base_url: Annotated[str, Word, StringConstraints(pattern=r"^https?://")]
     model_name: Annotated[str, Word]
     model_api_key: Annotated[str, Word]

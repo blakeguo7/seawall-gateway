@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import select, text
@@ -58,6 +60,30 @@ async def test_the_models_of_a_key_can_be_listed_before_and_after_it_is_saved(ga
     await alice.put("/api/key", json=KEY)
     assert (await alice.post("/api/models", json={"provider": "test"})).json() == {"models": ["m-1", "m-2"]}
     assert code(await alice.post("/api/models", json={"provider": "other"})) == (422, "key_needed")
+
+
+async def test_a_provider_with_its_own_interface_and_a_long_list_of_models(gateway):
+    """As OpenAI and Claude: a header of their own, models an agent cannot use, and another profile in the room."""
+    alice = await gateway.user("alice", key=False)
+    models = (await alice.post("/api/models", json={"provider": "picky", "key": GOOD_KEY})).json()["models"]
+    assert models == ["gpt-10-x", "gpt-6.2-sol", "o3"]
+    assert (await alice.put("/api/key", json={**KEY, "provider": "picky"})).status_code == 200
+    await alice.get("/v1/sessions")
+    assert next(iter(gateway.keeper.specs.values()))["model_api"] == "openai-responses"
+
+
+async def test_a_provider_that_does_not_serve_this_region_does_not_blame_the_key(gateway):
+    alice = await gateway.user("alice", key=False)
+    assert code(await alice.put("/api/key", json={**KEY, "provider": "elsewhere"})) == (502, "region_refused")
+
+
+def test_the_providers_that_ship_are_complete():
+    listed = Settings(database_url="x", master_keys={1: b"k" * 32}, keeper_token="t").providers()
+    assert list(listed) == ["deepseek", "qwen", "glm", "claude", "openai"]
+    assert {name: p.api for name, p in listed.items() if p.api != "openai-compatible"} == {"claude": "claude-api", "openai": "openai-responses"}
+    for provider in listed.values():
+        assert provider.base_url.startswith("https://") and provider.key_url.startswith("https://")
+        assert re.match(provider.usable_models, provider.example_model)
 
 
 async def test_a_key_moved_to_another_users_row_cannot_be_used(gateway):
