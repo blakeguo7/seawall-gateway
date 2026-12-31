@@ -44,6 +44,17 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         if not self.allowed(): return
+        if self.path == "/v1/messages":  # Claude's interface
+            for event in (
+                {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "m", "content": [],
+                    "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 9, "output_tokens": 1}}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": f"up to {body['max_tokens']} tokens"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 5}},
+                {"type": "message_stop"},
+            ): self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+            return
         last = body["messages"][-1]
         text = last["content"] if isinstance(last["content"], str) else "".join(p.get("text", "") for p in last["content"])
         if last["role"] == "user" and "RUN " in text:
@@ -138,6 +149,8 @@ class Service:
         (folder / "provider.py").write_text(PROVIDER)
         (folder / "providers.json").write_text(json.dumps({"e2e": {
             "name": "E2E", "example_model": "m", "base_url": "http://provider:9000/v1",
+        }, "like-claude": {
+            "name": "Like Claude", "example_model": "m", "base_url": "http://provider:9000/v1", "api": "claude-api",
         }}))
         (folder / "extra.yaml").write_text(json.dumps({"services": {
             "gateway": {"environment": {"GATEWAY_PROVIDERS_FILE": "/providers.json"},
@@ -218,6 +231,18 @@ def test_a_new_users_first_request_opens_their_room_and_the_agent_works(service,
     assert "cron_create" in session["spec"]["disallowed_tools"] and "web_search" not in session["spec"]["disallowed_tools"]
     assert alice.ask(session["id"], "RUN tr a-z A-Z < secret.txt | tee loud.txt") == "ALICE'S SECRET"
     assert alice.http.get("/v1/files/content", params={"path": "diary/loud.txt"}).content == b"ALICE'S SECRET\n"
+
+
+def test_a_provider_with_another_interface_can_be_chosen(alice):
+    use = lambda provider: alice.http.put("/api/key", json={"provider": provider, "model": "m", "key": KEY}).raise_for_status()  # noqa: E731
+    use("like-claude")
+    try:
+        session = alice.http.post("/v1/sessions", json={}).json()["id"]
+        alice.ask(session, "hello")
+        assert "up to 32000 tokens" in alice.http.get(f"/v1/sessions/{session}/messages").text
+        alice.http.delete(f"/v1/sessions/{session}").raise_for_status()
+    finally:
+        use("e2e")
 
 
 def test_the_web_page_is_there(service):

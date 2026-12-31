@@ -28,6 +28,7 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
 HOST = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
 INTERNAL = (".local", ".localhost", ".internal", ".lan", ".home", ".corp", ".arpa")
 MAX_SITES = 20
+WRONG_PLACE = re.compile(r"country|region|request not allowed", re.IGNORECASE)  # in OpenAI's and Anthropic's words
 
 
 class KeyIn(Body):
@@ -73,7 +74,7 @@ async def show_key(me: Me, s: Services = Depends(services)) -> dict[str, Any]:
 async def save_key(body: KeyIn, me: Me, s: Services = Depends(services)) -> dict[str, Any]:
     provider, secret = _provider(s, body.provider), _given_key(body.key)
     if secret is not None:
-        await try_key(s.http, provider.name, provider.check_url, secret)
+        await try_key(s.http, provider, secret)
     async with s.rooms.changing(me.id), s.db.begin() as db:
         row = await db.get(ModelKey, me.id, with_for_update=True)
         if secret is None:
@@ -113,7 +114,7 @@ async def list_models(body: ModelsIn, me: Me, s: Services = Depends(services)) -
             secret = s.vault.open(row.sealed_key, bound_to=key_binding(me.id, row.provider))
         except SealError as exc:
             raise Problem(409, "no_key", "your API key can no longer be read; please save it again") from exc
-    return {"models": await try_key(s.http, provider.name, provider.check_url, secret)}
+    return {"models": await try_key(s.http, provider, secret)}
 
 
 def _provider(s: Services, name: str) -> Provider:
@@ -131,13 +132,16 @@ def _given_key(key: SecretStr | None) -> str | None:
     return secret
 
 
-async def try_key(http: httpx.AsyncClient, name: str, url: str, secret: str) -> list[str]:
+async def try_key(http: httpx.AsyncClient, provider: Provider, secret: str) -> list[str]:
     """Ask the provider for its list of models, which costs nothing, to see whether the key works."""
+    name = provider.name
     try:
-        answer = await http.get(url, headers={"Authorization": f"Bearer {secret}"}, timeout=15)
+        answer = await http.get(provider.check_url, headers={**provider.headers, "Authorization": f"Bearer {secret}"}, timeout=15)
     except httpx.HTTPError as exc:
         log.warning("cannot reach %s to try a key: %s", name, type(exc).__name__)
         raise Problem(502, "provider_unreachable", f"{name} does not answer; try again later") from exc
+    if answer.status_code == 403 and WRONG_PLACE.search(answer.text):
+        raise Problem(502, "region_refused", f"{name} does not serve the region this server is in")
     if answer.status_code in (401, 403):
         raise Problem(422, "key_refused", f"{name} does not accept this key")
     if answer.status_code != 200:
@@ -146,7 +150,8 @@ async def try_key(http: httpx.AsyncClient, name: str, url: str, secret: str) -> 
         found = [model["id"] for model in answer.json()["data"]]
     except (ValueError, KeyError, TypeError):
         return []  # the key works; the list is only a help
-    return sorted(id_ for id_ in found if isinstance(id_, str) and MODEL.fullmatch(id_))[:500]
+    usable = re.compile(provider.usable_models)
+    return sorted(id_ for id_ in found if isinstance(id_, str) and MODEL.fullmatch(id_) and usable.match(id_))[:500]
 
 
 # --- the web ------------------------------------------------------------------------------------

@@ -184,9 +184,11 @@ class Rooms:
         except SealError as exc:
             log.error("the stored key of user %d cannot be opened", user_id)
             raise Problem(409, "no_key", "your API key can no longer be read; please save it again") from exc
+        provider = self._providers[key.provider]
         return {
             "server_token": self._vault.room_token(user_id),
-            "model_base_url": self._providers[key.provider].base_url,
+            "model_api": provider.api,
+            "model_base_url": provider.base_url,
             "model_name": key.model,
             "model_api_key": secret,
             "network": network,

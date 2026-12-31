@@ -55,6 +55,7 @@ class RoomSpec:
     """What the gateway says about one room."""
 
     server_token: str
+    model_api: str  # the name of Seawall's profile for the interface that the provider speaks
     model_base_url: str
     model_name: str
     model_api_key: str  # goes to the gate, never into the container where the agent works
@@ -173,6 +174,7 @@ class RoomKeeper:
             network=limits.doors_network,
             environment={
                 "GATE_SEAWALL": f"{seawall_ip}:8765",
+                "GATE_MODEL_API": spec.model_api,
                 "GATE_MODEL_URL": spec.model_base_url,
                 "GATE_MODEL_KEY": spec.model_api_key,
                 "GATE_NETWORK": spec.network,
@@ -192,10 +194,13 @@ class RoomKeeper:
             ulimits=[Ulimit(name="core", soft=0, hard=0), Ulimit(name="nofile", soft=4096, hard=4096)],
             environment={
                 "SEAWALL_SERVER_TOKEN": spec.server_token,
-                "SEAWALL_PROFILE": "openai-compatible",
+                "SEAWALL_PROFILE": spec.model_api,
                 "SEAWALL_BASE_URL": f"http://{gate_ip}:8766/v1",  # the gate adds the key
                 "SEAWALL_MODEL": spec.model_name,
                 "SEAWALL_OPENAI_API_KEY": "kept-by-the-gate",
+                "SEAWALL_ANTHROPIC_API_KEY": "kept-by-the-gate",
+                # Claude and OpenAI count their thinking towards the length of an answer, and take this much.
+                **({"SEAWALL_MAX_TOKENS": "32000"} if spec.model_api != "openai-compatible" else {}),
                 "SEAWALL_WEB_PROXY": proxy,
                 **{name: proxy for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")},
                 **{name: f"localhost,127.0.0.1,{gate_ip}" for name in ("NO_PROXY", "no_proxy")},

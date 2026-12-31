@@ -10,7 +10,7 @@ from keeper.rooms import RoomKeeper, RoomLimits, RoomSpec
 
 TOKEN = "t" * 20
 SPEC = {
-    "server_token": "s" * 64, "model_base_url": "https://api.deepseek.com/v1", "model_name": "deepseek-chat",
+    "server_token": "s" * 64, "model_api": "openai-compatible", "model_base_url": "https://api.deepseek.com/v1", "model_name": "deepseek-chat",
     "model_api_key": "sk-123456", "network": "list", "sites": ["github.com"],
 }
 

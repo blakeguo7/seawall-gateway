@@ -15,6 +15,7 @@ const BY_CODE: Record<string, string> = {
   key_needed: '请填写 API key',
   key_refused: 'API key 无效',
   provider_unreachable: '暂时无法连接服务商，请稍后再试',
+  region_refused: '服务商不支持服务器所在的地区',
   bad_host: '域名格式不对，例如 docs.python.org',
   busy: '任务运行中，请稍后再试',
   all_rooms_taken: '当前使用人数已满，请稍后再试',
@@ -64,6 +65,10 @@ export function explainEnding(reason: string, detail: string): Ending {
 }
 
 function modelProblem(detail: string): Ending | null {
+  // These two are Seawall's own words, for what Claude and OpenAI report without an error.
+  if (/declined to answer/.test(detail)) return { text: '模型拒绝回答，请换个说法' }
+  if (/cut off after/.test(detail)) return { text: '回答太长，没有写完，请把任务拆小一些' }
+  if (/country, region|request not allowed/i.test(detail)) return { text: '服务商不支持服务器所在的地区', toModel: true }
   // Balance first: some providers send it with a code that otherwise means "too many requests".
   if (/\b402\b|insufficient|balance|arrear|overdue|quota|余额|欠费|资源包|\b1113\b/i.test(detail)) return { text: '账户余额不足', toModel: true }
   if (/\b40[13]\b|authenticat|invalid.{0,20}key|unauthorized|令牌|no usable model credentials/i.test(detail)) return { text: 'API key 无效', toModel: true }

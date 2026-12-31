@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -16,8 +16,11 @@ class Provider(BaseModel):
 
     name: str
     base_url: str
+    api: Literal["openai-compatible", "openai-responses", "claude-api"] = "openai-compatible"  # Seawall's profile for it
     example_model: str
     models_url: str | None = None  # where a key is tried out; ``base_url`` + ``/models`` if not given
+    headers: dict[str, str] = {}  # sent along when a key is tried out
+    usable_models: str = ""  # how the names of the models an agent can use begin, where the list has others too
     key_url: str = ""  # the provider's page where users get a key
 
     @property

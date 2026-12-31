@@ -19,6 +19,15 @@ suite('why a run failed, from what providers really answer or document', () => {
     ["Error code: 400 - This model's maximum context length is 65536 tokens", '对话太长'],
     ['Connection error.', '无法连接'], ['Request timed out.', '无法连接'], ['Error code: 503 - Service unavailable', '无法连接'],
     ['Error code: 502 - cannot connect to api.deepseek.com', '无法连接'], // the gate
+    // Claude and OpenAI
+    ["Error code: 401 - {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'invalid x-api-key'}}", 'API key 无效'],
+    ["Error code: 400 - {'error': {'message': 'Your credit balance is too low to access the Anthropic API.'}}", '账户余额不足'],
+    ["Error code: 429 - {'error': {'message': 'You exceeded your current quota', 'code': 'insufficient_quota'}}", '账户余额不足'],
+    ["Error code: 403 - {'error': {'code': 'unsupported_country_region_territory', 'message': 'Country, region, or territory not supported'}}", '地区'],
+    ["Error code: 403 - {'error': {'type': 'forbidden', 'message': 'Request not allowed'}}", '地区'],
+    ["Error code: 529 - {'error': {'type': 'overloaded_error', 'message': 'Overloaded'}}", '无法连接'],
+    ['the model declined to answer this (cyber)', '拒绝'],
+    ['the answer was cut off after 32000 output tokens', '太长'],
     ['KeyError: something odd', '请重试'],
   ])('%s', (detail, expected) => {
     const ending = explainEnding('error', detail)
