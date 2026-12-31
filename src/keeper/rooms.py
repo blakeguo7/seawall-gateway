@@ -18,7 +18,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from ipaddress import IPv4Network
+from ipaddress import IPv4Address, IPv4Network
 from typing import Any
 
 import docker
@@ -181,13 +181,18 @@ class RoomKeeper:
                 "GATE_EXTRA_HOSTS": ",".join(spec.sites),
             },
         )
-        network.connect(gate, ipv4_address=gate_ip)
+        # With an address of the network card too: gVisor remembers it, and would look for a gate that was
+        # started again at the old one for most of a minute.
+        network.connect(gate, ipv4_address=gate_ip, mac_address="02:42:" + IPv4Address(gate_ip).packed.hex(":"))
         gate.start()
 
         proxy = f"http://{gate_ip}:3128"
         seawall = self.docker.containers.create(
             limits.seawall_image, name=names["seawall"], labels=labels,
-            **self._closed_in(cpus=limits.cpus, memory_mb=limits.memory_mb, processes=256, tmp_mb=256),
+            # gVisor keeps about two processes of its own for each one inside, and ends altogether when it cannot
+            # have another. So its limit is higher; the memory limit stops a fork bomb as well.
+            **self._closed_in(
+                cpus=limits.cpus, memory_mb=limits.memory_mb, processes=2048 if limits.runtime == "runsc" else 256, tmp_mb=256),
             network=names["network"],
             networking_config={names["network"]: self.docker.api.create_endpoint_config(ipv4_address=seawall_ip)},
             volumes={names["files"]: {"bind": "/home/agent"}, names["state"]: {"bind": "/state"}},
