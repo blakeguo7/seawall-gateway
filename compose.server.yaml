@@ -1,0 +1,53 @@
+# On a server: HTTPS in front of compose.yaml. scripts/setup.py --site puts both files into COMPOSE_FILE
+# in .env, so that "docker compose up -d" starts everything. See README.md.
+services:
+  nginx:
+    image: seawall-nginx:local
+    build:
+      dockerfile_inline: |
+        FROM nginx:1.30
+        RUN install -d -o nginx -g nginx /var/lib/acme
+    user: "101:101"    # nginx; Docker lets it have ports 80 and 443
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 128m
+    command: ["nginx", "-c", "/tmp/nginx.conf", "-g", "daemon off;"]
+    environment:
+      SITE: ${SITE:?the domain or IP address of this server}
+      ACME_DIRECTORY: ${ACME_DIRECTORY:-https://acme-v02.api.letsencrypt.org/directory}
+      CERTIFICATE_PROFILE: ${CERTIFICATE_PROFILE:-classic}
+      LETS_ENCRYPT_TERMS: ${LETS_ENCRYPT_TERMS:?read https://letsencrypt.org/repository/ and, if you agree, write LETS_ENCRYPT_TERMS=agreed into .env}
+      NGINX_ENVSUBST_FILTER: "^(SITE|ACME_DIRECTORY|CERTIFICATE_PROFILE)$$"
+      NGINX_ENVSUBST_OUTPUT_DIR: /tmp
+    volumes:
+      - ./nginx:/etc/nginx/templates:ro
+      - certificates:/var/lib/acme
+    tmpfs: ["/tmp:size=16m,mode=1777,nosuid,nodev", "/var/cache/nginx:size=1m,mode=1777,nosuid,nodev"]
+    ports: ["80:80", "443:443"]
+    networks: {front: {ipv4_address: 10.207.0.2}}
+    depends_on:
+      gateway: {condition: service_healthy}
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "5"}
+    healthcheck:    # port 80 answers with a redirect as soon as it runs, with or without a certificate
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://127.0.0.1/"]
+      interval: 30s
+      timeout: 4s
+      start_period: 20s
+      start_interval: 1s
+
+  gateway:
+    networks: [front]
+    environment:
+      FORWARDED_ALLOW_IPS: 10.207.0.2    # only nginx may say who the client is
+
+networks:
+  front:    # ip_range keeps everybody else away from the address of nginx
+    ipam: {config: [{subnet: 10.207.0.0/28, ip_range: 10.207.0.8/29}]}
+
+volumes:
+  certificates: {}    # and the account at Let's Encrypt; nothing is lost with it, but new ones are limited per week

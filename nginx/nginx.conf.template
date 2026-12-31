@@ -1,0 +1,77 @@
+# The front door on a server: HTTPS for browsers, and everything passed on to the gateway.
+# The certificate comes from Let's Encrypt and is renewed by nginx itself. ${SITE} and the other two
+# names in braces are filled in when the container starts (compose.server.yaml).
+
+load_module modules/ngx_http_acme_module.so;
+
+worker_processes auto;
+pid /tmp/nginx.pid;
+error_log /dev/stderr notice;
+
+events { worker_connections 2048; }
+
+http {
+    server_tokens off;
+    # Paths only: what comes after "?" can hold a part of what users write.
+    log_format short '$time_iso8601 $remote_addr $request_method $uri $status $body_bytes_sent $request_time';
+    access_log /dev/stdout short;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;    # Docker's own
+    upstream gateway {
+        zone gateway 64k;
+        server gateway:8000 resolve;    # looked up again when the gateway has been replaced
+    }
+
+    acme_issuer letsencrypt {
+        uri ${ACME_DIRECTORY};
+        profile ${CERTIFICATE_PROFILE};
+        state_path /var/lib/acme;
+        accept_terms_of_service;    # compose.server.yaml does not start before the operator has agreed
+    }
+
+    # Slow or greedy clients. The gateway counts what each user does; this is for everybody else.
+    client_header_timeout 15s;
+    client_body_timeout 60s;
+    limit_req_zone $binary_remote_addr zone=requests:10m rate=20r/s;
+    limit_conn_zone $binary_remote_addr zone=connections:10m;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    server {
+        listen 80 default_server;    # also where Let's Encrypt looks whether this server is ours
+        location / { return 301 https://${SITE}$request_uri; }
+    }
+
+    server {
+        # The only one, so it also answers browsers that send no name, as they do for a bare IP address.
+        listen 443 ssl default_server;
+        http2 on;
+        server_name ${SITE};
+        if ($host != "${SITE}") { return 421; }
+
+        acme_certificate letsencrypt;
+        ssl_certificate $acme_certificate;
+        ssl_certificate_key $acme_certificate_key;
+        ssl_certificate_cache max=2;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:tls:1m;
+        add_header Strict-Transport-Security "max-age=31536000" always;
+
+        limit_req zone=requests burst=100 nodelay;
+        limit_conn connections 60;
+        client_max_body_size 61m;    # a little more than the gateway takes, so that its own error is seen
+
+        location / {
+            proxy_pass http://gateway;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $remote_addr;    # replaced, not added to: a client can write anything in it
+            proxy_set_header X-Forwarded-Proto https;
+            # Events must arrive while a task runs, and uploads must not pile up here.
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_read_timeout 1h;
+        }
+    }
+}

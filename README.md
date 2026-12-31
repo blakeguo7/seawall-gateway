@@ -14,6 +14,7 @@
 | 网页（web） | 用户看到的页面：登录、对话、文件、设置。用 React 和 TypeScript 写，由网关提供 |
 | 网关（gateway） | 注册、登录、保存 key、限流，再把请求转到用户自己的房间 |
 | 管家（keeper） | 开、关、删房间。只有它能控制 Docker，也只有网关能找它 |
+| Nginx | 只在服务器上有：站在最前面，负责 HTTPS |
 | MySQL | 存账号、邀请码、加密后的 key、每个人的网络设置 |
 | 房间（room） | 一个用户的两个容器、一个网络和两个数据卷。Seawall 在里面，门（gate）管进出 |
 
@@ -61,6 +62,50 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 
 ---
 
+## 放到服务器上
+
+需要一台 Linux 服务器（2 核 8 GB 能同时开 5 个房间），装好 Docker，对外开放 80 和 443 端口。
+
+1. 把两个项目放在一起：
+
+   ```bash
+   git clone https://github.com/blakeguo7/seawall.git Seawall
+   git clone https://github.com/blakeguo7/seawall-gateway.git
+   cd seawall-gateway
+   ```
+
+2. 生成配置，`--site` 后面写你的域名。还没有域名的话，写服务器的 IP 也可以：
+
+   ```bash
+   python3 scripts/setup.py --site chat.example.com
+   ```
+
+3. HTTPS 证书由 Let's Encrypt 免费发。先看它的[条款](https://letsencrypt.org/repository/)，同意的话，在 `.env` 里把 `LETS_ENCRYPT_TERMS=` 改成 `LETS_ENCRYPT_TERMS=agreed`。
+
+4. 打包、启动、生成第一个邀请码：
+
+   ```bash
+   docker compose --profile images build
+   docker compose up -d --wait
+   docker compose exec gateway python -m gateway invite
+   ```
+
+服务器上比自己电脑上多了一个 Nginx，它站在最前面：负责 HTTPS，自己申请证书，快到期了自己换新的，再把请求转给网关。
+
+**让别人进来之前，还要在服务器上装好 gVisor 和硬盘上限，再测一遍**，做法见 Seawall 的 [docs/container.md](https://github.com/blakeguo7/seawall/blob/main/docs/container.md)。没有它们的时候，一个用户能占满整块硬盘。
+
+---
+
+## 有哪些模型
+
+DeepSeek、Qwen、GLM、Claude、OpenAI，写在 `src/gateway/providers.json` 里。用户填自己的 key，费用由厂商直接找用户收。
+
+前三家用的是同一种接口（Chat Completions）。Claude 和 OpenAI 用的是各自的接口，写在 `api` 那一项，因为 OpenAI 的新模型只有在自己的新接口里才能调用工具。
+
+Claude 和 OpenAI 有地区限制：服务器要在它们支持的地区，用的人也要在支持的地区。名单看 [Anthropic](https://www.anthropic.com/legal/supported-regions) 和 [OpenAI](https://developers.openai.com/api/docs/supported-countries) 的官网。
+
+---
+
 ## 一条消息是怎么走的
 
 1. `auth.py`：从 Cookie 或者 `Authorization` 里认出是谁。
@@ -103,6 +148,7 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
 | 10 | `web/src/transcript.ts` | 怎么把一个个事件变成页面上的对话 |
 | 11 | `web/src/pages/Chat.tsx`、`Composer.tsx` | 对话和输入框 |
 | 12 | `web/src/explain.ts` | 页面上的提示：怎么把厂商的英文报错变成一句中文 |
+| 13 | `nginx/nginx.conf.template` | 证书怎么来，请求怎么转，怎么把用户真正的 IP 告诉网关 |
 
 ---
 
@@ -164,6 +210,7 @@ docker compose exec gateway python -m gateway set-password 用户名
 | `MAX_OPEN_ROOMS` | 5 | 最多同时开几个房间 |
 | `IDLE_MINUTES` | 15 | 多久没人用就关 |
 | `ROOM_CPUS`、`ROOM_MEMORY_MB` | 1、1024 | 每个房间的 CPU 和内存 |
+| `SITE`、`CERTIFICATE_PROFILE` | 空、`classic` | 服务器的域名或 IP，和证书的种类。IP 只能用 `shortlived` |
 | `ROOM_RUNTIME`、`ROOM_FILES_SIZE`、`ROOM_STATE_SIZE` | 空 | gVisor 和硬盘上限，只有准备好的 Linux 服务器才能用 |
 
 每分钟能发多少次请求这类设置在 `src/gateway/config.py`。
@@ -195,7 +242,6 @@ scripts/test.sh
 - **网页上不能删除文件**，可以让助手删。
 - **审批的时候看不到要写的内容**，只能看到文件名。写完以后可以下载来看。
 - **只能跑一个网关。** 限流的次数和谁的房间开着，都记在它的内存里。要跑好几个，就得把这些放进 Redis。
-- **登录的次数限制是按 IP 算的。** 前面加了 Nginx 以后，要告诉网关相信它传来的 IP（`FORWARDED_ALLOW_IPS`），不然所有人会被当成同一个 IP。
 - **能控制这台服务器的人看得到 key。** 它在门的容器里是明文的，不然没办法用。
 - **用户的 agent 从你的服务器上网。** 有人拿它做坏事，投诉会找到你，所以邀请码只发给信得过的人。
 - **忘记密码要找你。** 没有邮箱，只能由你用 `set-password` 重设。
