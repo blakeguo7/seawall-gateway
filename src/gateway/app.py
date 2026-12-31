@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.responses import Response
@@ -26,6 +31,8 @@ from gateway.security import Passwords, Vault
 from gateway.services import Services
 
 log = logging.getLogger(__name__)
+
+STATUS_LASTS = 15 * 60  # ops/watch.py writes every five minutes
 
 
 def create_app(settings: Settings | None = None, *, keeper: Keeper | None = None) -> FastAPI:
@@ -69,10 +76,31 @@ def create_app(settings: Settings | None = None, *, keeper: Keeper | None = None
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/status", include_in_schema=False)
+    async def status() -> JSONResponse:
+        """For whoever watches from outside: 200 when all is well, or 503 and what is not. No details."""
+        problems = _problems_written_down(settings.status_file)
+        try:
+            async with app.state.services.db.begin() as db:
+                await db.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            problems.append("database")
+        return JSONResponse({"problems": problems}, 503 if problems else 200)
+
     if settings.web_dir.is_dir():
         app.mount("/", WebPage(directory=settings.web_dir, html=True))  # last: it takes every path that is left
     app.add_middleware(PrivateByDefault)
     return app
+
+
+def _problems_written_down(file: Path | None) -> list[str]:
+    if file is None:
+        return []
+    try:
+        found = json.loads(file.read_text())
+        return list(found["problems"]) if time.time() - found["at"] < STATUS_LASTS else ["watch"]
+    except (OSError, ValueError, KeyError):
+        return ["watch"]  # the one that should be writing it does not
 
 
 class WebPage(StaticFiles):

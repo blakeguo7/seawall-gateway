@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 
 async def test_the_page_is_served_and_may_load_nothing_from_elsewhere(make_gateway, tmp_path):
     web = tmp_path / "web"
@@ -28,3 +31,21 @@ async def test_the_page_is_served_and_may_load_nothing_from_elsewhere(make_gatew
 
 async def test_without_a_page_there_is_only_the_api(gateway):
     assert (await gateway.client().get("/")).status_code == 404
+
+
+async def test_the_status_says_what_is_wrong_and_notices_when_nobody_looks_any_more(make_gateway, tmp_path):
+    file = tmp_path / "status.json"
+    http = (await make_gateway(status_file=file)).client()
+
+    async def status() -> tuple[int, list[str]]:
+        answer = await http.get("/api/status")
+        return answer.status_code, answer.json()["problems"]
+
+    assert await status() == (503, ["watch"])  # nothing written yet
+    file.write_text(json.dumps({"at": time.time(), "problems": []}))
+    assert await status() == (200, [])
+    file.write_text(json.dumps({"at": time.time(), "problems": ["backup", "disk"]}))
+    assert await status() == (503, ["backup", "disk"])
+    file.write_text(json.dumps({"at": time.time() - 3600, "problems": []}))
+    assert await status() == (503, ["watch"])
+    assert (await (await make_gateway()).client().get("/api/status")).status_code == 200  # on one's own machine

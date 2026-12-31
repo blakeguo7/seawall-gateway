@@ -6,12 +6,16 @@ model provider, and removes everything afterwards. Needs Docker and the images `
 ``seawall-gate:local`` (README.md says how to build them); no API key.
 
     python3 scripts/test_service_e2e.py            # or: pytest scripts/test_service_e2e.py -v
+
+On a server with gVisor and with Docker's data on XFS with pquota, set SEAWALL_E2E_SERVER=1 to give the rooms
+a kernel of their own and disk limits, and to check those too. SEAWALL_E2E_SERVER=gvisor leaves the disk out.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import secrets
 import socket
@@ -28,6 +32,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT = PREFIX = "seawall-e2e"
 PASSWORD, KEY = "correct horse battery", "sk-e2e-0123456789-SECRET"
 IDLE_SECONDS = 20
+ON_SERVER = os.environ.get("SEAWALL_E2E_SERVER", "")
+PROTECTIONS = {
+    **({"ROOM_RUNTIME": "runsc"} if ON_SERVER else {}),
+    **({"ROOM_FILES_SIZE": "300m", "ROOM_STATE_SIZE": "100m"} if ON_SERVER == "1" else {}),
+}
 
 # The provider: says which keys are good, and plays the model. "RUN <command>" makes it call the bash tool.
 PROVIDER = r'''
@@ -142,9 +151,10 @@ class Service:
             "MASTER_KEYS": f"1:{base64.b64encode(secrets.token_bytes(32)).decode()}",
             "MYSQL_PASSWORD": secrets.token_hex(16), "KEEPER_TOKEN": secrets.token_hex(16),
         }
-        (folder / "env").write_text("".join(f"{k}={v}\n" for k, v in {
+        self.env_file = folder / "env"
+        self.env_file.write_text("".join(f"{k}={v}\n" for k, v in {
             **self.secrets, "PORT": self.port, "COOKIE_SECURE": "false", "ROOM_PREFIX": PREFIX, "ROOM_NETWORKS": "10.208.0.0/12",
-            "IDLE_MINUTES": IDLE_SECONDS / 60, "MAX_OPEN_ROOMS": 2,
+            "IDLE_MINUTES": IDLE_SECONDS / 60, "MAX_OPEN_ROOMS": 2, **PROTECTIONS,
         }.items()))
         (folder / "provider.py").write_text(PROVIDER)
         (folder / "providers.json").write_text(json.dumps({"e2e": {
@@ -172,6 +182,7 @@ class Service:
         return set(docker("ps", "--filter", f"label={PREFIX}.room", "--format", "{{.Names}}").split())
 
     def clean_up(self) -> None:
+        docker("volume", "rm", "-f", f"{PREFIX}-backup-cache", f"{PREFIX}-backup-service", check=False)
         self._remove(["rm", "-f"], ("ps", "-aq"))
         self.compose("down", "-v", "--remove-orphans", check=False)
         self._remove(["network", "rm"], ("network", "ls", "-q"))
@@ -383,6 +394,48 @@ def test_a_user_can_let_the_agent_work_without_questions(alice):
         assert time.monotonic() < deadline, "the run did not go on"
         time.sleep(0.1)
     assert alice.http.get("/v1/files/content", params={"path": "auto.txt"}).content == b"done\n"
+
+
+def test_a_backup_brings_everything_back_even_to_an_empty_server(service, alice, bob, tmp_path):
+    with service.env_file.open("a") as env:
+        env.write(f"BACKUP_REPOSITORY={tmp_path / 'repository'}\nBACKUP_PASSWORD=e2e-backup\n")
+
+    def backup(*args: str) -> str:
+        done = subprocess.run([sys.executable, str(ROOT / "ops" / "backup.py"), *args], capture_output=True, text=True, timeout=300, env={
+            **os.environ, "SEAWALL_ENV": str(service.env_file), "SEAWALL_STATE": str(tmp_path / "state"),
+            "SEAWALL_COMPOSE": " ".join(service._compose[1:]),
+        })
+        assert done.returncode == 0, done.stdout + done.stderr
+        return done.stdout
+
+    bob.http.put("/v1/files/content", params={"path": "kept.txt"}, content=b"bob's file").raise_for_status()
+    talk = bob.http.post("/v1/sessions", json={"title": "bob's talk"}).json()["id"]
+    bob.ask(talk, "RUN echo spoken")
+    talks, said = alice.http.get("/v1/sessions").json()["sessions"], bob.http.get(f"/v1/sessions/{talk}/messages").json()
+    docker("rm", "-f", *(f"{PREFIX}-{alice.id}-{part}" for part in ("seawall", "gate")))  # one room is open, the other is not
+    first = json.loads(backup("run"))
+    assert first["users"] == 2 and first["problems"] == []
+    assert KEY not in subprocess.run(["grep", "-r", "bob's file", str(tmp_path / "repository")], capture_output=True, text=True).stdout
+    assert json.loads(backup("run"))["added"] < first["added"] / 2  # only what is new
+    assert backup("list").count(PREFIX) >= 2
+
+    # everything Bob had is lost, and Alice did something since
+    alice.http.get("/v1/sessions")  # finds her room gone; the next request opens it again
+    alice.http.put("/v1/files/content", params={"path": "newer.txt"}, content=b"after the backup").raise_for_status()
+    docker("rm", "-f", *(f"{PREFIX}-{bob.id}-{part}" for part in ("seawall", "gate")))
+    docker("volume", "rm", *(f"{PREFIX}-{bob.id}-{part}" for part in ("files", "state")))
+    service.sql("DELETE FROM users WHERE username = 'bob'")
+    assert bob.http.get("/api/me").status_code == 401
+
+    backup("restore", "--yes")
+    assert bob.http.get("/api/me").json()["username"] == "bob"  # still logged in, and the key can still be opened:
+    assert bob.http.get("/v1/files/content", params={"path": "kept.txt"}).content == b"bob's file"
+    assert bob.http.get(f"/v1/sessions/{talk}/messages").json() == said
+    assert bob.ask(talk, "RUN cat ../kept.txt kept.txt 2>/dev/null").endswith("bob's file")
+    assert alice.http.get("/v1/sessions").json()["sessions"] == talks
+    assert alice.http.get("/v1/files/content", params={"path": "newer.txt"}).status_code == 404
+    backup("fetch", str(tmp_path / "out"))
+    assert (tmp_path / "out" / f"{PREFIX}-{bob.id}-files").is_dir() and (tmp_path / "out" / "service" / "gateway.sql").is_file()
 
 
 def test_deleting_an_account_leaves_nothing_and_harms_nobody(service, alice, bob):
