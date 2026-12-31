@@ -339,6 +339,8 @@ def test_the_database_does_not_give_away_a_key(service, alice):
 @pytest.mark.skipif(not ON_SERVER, reason="needs a Linux server with gVisor")
 def test_on_a_server_every_user_has_a_kernel_of_their_own(alice):
     assert "gvisor" in alice.sh("uname -r")
+    many = alice.sh("for i in $(seq 400); do sleep 3 & done; ls /proc | grep -c '^[0-9]'")
+    assert int(many.split()[-1]) > 300 and alice.http.get("/v1/sessions").status_code == 200
 
 
 @pytest.mark.skipif(ON_SERVER != "1", reason="needs a Linux server whose Docker data is on XFS with pquota")
