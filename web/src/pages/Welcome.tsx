@@ -1,13 +1,17 @@
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { api } from '../api'
-import { Problem, useAction } from '../ui'
+import { Text } from '../Text'
+import { Dialog, Problem, useAction } from '../ui'
 
 export function Welcome({ onIn }: { onIn: (username: string) => void }) {
   const [isNew, setIsNew] = useState(false)
   const [invite, setInvite] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [notice, setNotice] = useState('')
+  const [reading, setReading] = useState(false)
   const { busy, error, setError, run } = useAction()
+  useEffect(() => { api.notice().then(setNotice, () => {}) }, [])
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -27,8 +31,10 @@ export function Welcome({ onIn }: { onIn: (username: string) => void }) {
         <input aria-label="密码" type="password" placeholder={isNew ? '密码（至少 10 位）' : '密码'} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={isNew ? 'new-password' : 'current-password'} />
         <Problem>{error}</Problem>
         <button className="solid" disabled={busy || !username.trim() || !password || (isNew && !invite.trim())}>{isNew ? '注册' : '登录'}</button>
+        {isNew && notice && <p>注册即表示同意<button type="button" className="link" onClick={() => setReading(true)}>使用说明</button></p>}
         <p>{isNew ? '已有账号？' : '还没有账号？'}<button type="button" className="link" onClick={() => { setIsNew(!isNew); setError('') }}>{isNew ? '登录' : '注册'}</button></p>
       </form>
+      {reading && <Dialog title="使用说明" onClose={() => setReading(false)}><div className="text answer"><Text>{notice}</Text></div></Dialog>}
     </main>
   )
 }

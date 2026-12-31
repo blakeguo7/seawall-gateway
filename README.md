@@ -90,6 +90,8 @@ docker rm -f $(docker ps -aq --filter label=seawall.room)
    docker compose exec gateway python -m gateway invite
    ```
 
+注册页上的"使用说明"来自 `notice.md`。**换成你自己的**：里面写了服务器在哪、谁能看到数据、备份留多久，这些是你对用户的承诺。改完执行 `docker compose up -d --force-recreate gateway`。
+
 服务器上比自己电脑上多了一个 Nginx，它站在最前面：负责 HTTPS，自己申请证书，快到期了自己换新的，再把请求转给网关。
 
 **让别人进来之前，还要做完下面三节：隔离和硬盘上限、备份、报警。** 没有硬盘上限的时候，一个用户能占满整块硬盘。
@@ -239,6 +241,7 @@ cd web && npm install && npm run dev
 | `POST /api/logout` | 退出 |
 | `GET /api/me`，`POST /api/me/password` | 我是谁；改密码，同时让别的设备都退出 |
 | `DELETE /api/me` | 删除账号，连同容器、文件、聊天记录和 key，不能恢复 |
+| `GET /api/notice` | 注册时要同意的使用说明，不用登录 |
 | `GET /api/providers` | 可以选哪些模型厂商 |
 | `GET /api/status` | 服务器好不好，给外面的监控用，不用登录 |
 | `GET`、`PUT`、`DELETE /api/key` | 自己的 key。保存以后只能看到最后 4 位 |

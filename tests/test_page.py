@@ -33,6 +33,12 @@ async def test_without_a_page_there_is_only_the_api(gateway):
     assert (await gateway.client().get("/")).status_code == 404
 
 
+async def test_the_notice_can_be_read_before_registering(make_gateway, tmp_path):
+    (tmp_path / "notice.md").write_text("**Be kind**\n")
+    assert (await (await make_gateway(notice_file=tmp_path / "notice.md")).client().get("/api/notice")).json() == {"text": "**Be kind**"}
+    assert (await (await make_gateway(notice_file=tmp_path / "none")).client().get("/api/notice")).json() == {"text": ""}
+
+
 async def test_the_status_says_what_is_wrong_and_notices_when_nobody_looks_any_more(make_gateway, tmp_path):
     file = tmp_path / "status.json"
     http = (await make_gateway(status_file=file)).client()
