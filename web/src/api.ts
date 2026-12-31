@@ -58,6 +58,7 @@ export interface Listing { path: string; entries: FileEntry[]; truncated: boolea
 const session = (id: string) => `/v1/sessions/${id}`
 
 export const api = {
+  notice: () => call<{ text: string }>('GET', '/api/notice').then((r) => r.text),
   me: () => call<Me>('GET', '/api/me'),
   login: (username: string, password: string) => call<Me>('POST', '/api/login', { username, password }),
   register: (invite: string, username: string, password: string) =>

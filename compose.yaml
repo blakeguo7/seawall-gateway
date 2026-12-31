@@ -36,6 +36,7 @@ services:
       GATEWAY_DOCS: ${DOCS:-false}
       GATEWAY_MAX_OPEN_ROOMS: ${MAX_OPEN_ROOMS:-5}
       GATEWAY_IDLE_MINUTES: ${IDLE_MINUTES:-15}
+    volumes: ["./notice.md:/app/notice.md:ro"]
     networks: [doors, control, database]
     ports: ["127.0.0.1:${PORT:-8000}:8000"]    # this machine only; HTTPS goes in front of it
     healthcheck: &healthcheck

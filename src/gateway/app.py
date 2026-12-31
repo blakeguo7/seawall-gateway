@@ -76,6 +76,11 @@ def create_app(settings: Settings | None = None, *, keeper: Keeper | None = None
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/notice", tags=["account"])
+    async def notice() -> dict[str, str]:
+        """What people agree to when they register, as Markdown. Empty if the operator has written nothing."""
+        return {"text": settings.notice_file.read_text().strip() if settings.notice_file.is_file() else ""}
+
     @app.get("/api/status", include_in_schema=False)
     async def status() -> JSONResponse:
         """For whoever watches from outside: 200 when all is well, or 503 and what is not. No details."""

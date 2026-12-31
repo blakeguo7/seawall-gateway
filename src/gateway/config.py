@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     idle_minutes: float = 15  # a room nobody uses is closed after this
     evict_minutes: float = 5  # when all rooms are taken, one unused for this long makes place
 
+    notice_file: Path = Path("notice.md")  # what people agree to when they register; may be missing
     status_file: Path | None = None  # where ops/watch.py writes how the server is
 
     login_days: int = 30

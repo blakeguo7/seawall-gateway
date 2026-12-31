@@ -156,7 +156,7 @@ async def test_every_page_but_the_few_open_ones_needs_a_login(gateway):
     routes = [(method.upper(), path) for path, methods in gateway.app.openapi()["paths"].items() for method in methods]
     assert {("GET", "/v1/{path}"), ("DELETE", "/api/me"), ("PUT", "/api/key")} <= set(routes)
     for method, path in routes:
-        if path in ("/api/register", "/api/login"):
+        if path in ("/api/register", "/api/login", "/api/notice"):
             continue
         answer = await http.request(method, path.replace("{path}", "sessions"), json={})
         assert answer.status_code == 401, (method, path, answer.status_code)
